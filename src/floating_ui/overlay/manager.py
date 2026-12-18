@@ -22,6 +22,24 @@ from .xshape import xsync
 logger = logging.getLogger(__name__)
 
 VALID_ANNOTATE_OPS = ("text", "highlight", "point", "spotlight", "clear")
+VALID_SHARE_MODES = ("monitor", "window", "region")
+
+
+def _parse_region(
+    region: Optional[Any],
+) -> Optional[tuple[int, int, int, int]]:
+    """Parse region dict ({x,y,width,height} or {x,y,w,h}) or 4-sequence."""
+    if region is None:
+        return None
+    if isinstance(region, dict):
+        x = int(region.get("x", 0))
+        y = int(region.get("y", 0))
+        w = int(region.get("width", region.get("w", 0)))
+        h = int(region.get("height", region.get("h", 0)))
+        return (x, y, w, h)
+    if isinstance(region, (list, tuple)) and len(region) == 4:
+        return (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+    return None
 
 
 class OverlayManager:
@@ -46,6 +64,10 @@ class OverlayManager:
         self._visible: bool = True
         self._emergency_banner: bool = False
         self._started: bool = False
+        self._share_mode: str = "monitor"
+        self._region: Optional[tuple[int, int, int, int]] = None
+        self._show_region_border: bool = True
+        self._window_title: Optional[str] = None
 
         self._cursor_window = CursorWindow(size=cursor_size, fps=fps)
         self._annotation_window = AnnotationWindow(
@@ -69,16 +91,19 @@ class OverlayManager:
         if self._started:
             return
         self._started = True
-        self._cursor_window.set_visible_overlay(self._visible)
-        # Annotation window stays hidden until annotations or banner exist
+        self._cursor_window.set_visible_overlay(
+            self._visible and self._share_mode != "window"
+        )
+        # Annotation window stays hidden until annotations, banner, or mode chrome exist
         self._annotation_window.set_visible_overlay(self._visible)
         xsync(self._cursor_window)
         logger.info(
-            "OverlayManager started (%dx%d at %d,%d)",
+            "OverlayManager started (%dx%d at %d,%d, mode=%s)",
             self._width,
             self._height,
             self._screen_x,
             self._screen_y,
+            self._share_mode,
         )
 
     def stop(self) -> None:
@@ -98,21 +123,139 @@ class OverlayManager:
             logger.debug("Error during OverlayManager.stop(): %s", exc)
 
     # ------------------------------------------------------------------
+    # Share Scope Mode Switching
+    # ------------------------------------------------------------------
+
+    def set_share_mode(
+        self,
+        mode: str,
+        region: Optional[dict[str, Any]] = None,
+        window_title: Optional[str] = None,
+        show_region_border: bool = True,
+    ) -> dict[str, Any]:
+        """Switch overlay mode atomically between `monitor`, `window`, and `region`.
+
+        Clears stale coordinate annotations on transition while preserving any
+        active emergency stop banner.
+        """
+        normalized = (mode or "").lower().strip()
+        if normalized not in VALID_SHARE_MODES:
+            return {
+                "ok": False,
+                "err": "INVALID_SHARE_MODE",
+                "msg": f"Unsupported share mode: {mode!r}. Expected one of {VALID_SHARE_MODES}",
+            }
+
+        parsed_region: Optional[tuple[int, int, int, int]] = None
+        if normalized == "region":
+            parsed_region = _parse_region(region)
+            if parsed_region is None or parsed_region[2] <= 0 or parsed_region[3] <= 0:
+                return {
+                    "ok": False,
+                    "err": "INVALID_REGION",
+                    "msg": "region mode requires valid {x, y, width, height} with width>0, height>0",
+                }
+
+        # Always clear coordinate-dependent annotations on mode change
+        self._annotation_window.clear()
+
+        self._share_mode = normalized
+        self._region = parsed_region
+        self._show_region_border = bool(show_region_border)
+        self._window_title = window_title
+
+        if normalized == "monitor":
+            self._annotation_window.set_share_mode("monitor")
+            if self._started:
+                self._cursor_window.set_visible_overlay(self._visible)
+        elif normalized == "window":
+            self._cursor_window.stop_animations()
+            self._cursor_window.set_visible_overlay(False)
+            self._annotation_window.set_share_mode(
+                "window", window_title=window_title
+            )
+            self._annotation_window.set_window_status(
+                self._cursor_window.state, label=self._cursor_window.label
+            )
+        elif normalized == "region":
+            assert parsed_region is not None
+            rx, ry, rw, rh = parsed_region
+            self._annotation_window.set_share_mode(
+                "region",
+                allowed_region=parsed_region,
+                show_region_border=self._show_region_border,
+            )
+            # Center AI cursor inside allowed region
+            self._cursor_window.set_position(rx + rw // 2, ry + rh // 2)
+            if self._started:
+                self._cursor_window.set_visible_overlay(self._visible)
+
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        Gdk.flush()
+        xsync(self._annotation_window)
+
+        return {
+            "ok": True,
+            "share_mode": self._share_mode,
+            "region": (
+                {
+                    "x": self._region[0],
+                    "y": self._region[1],
+                    "width": self._region[2],
+                    "height": self._region[3],
+                }
+                if self._region is not None
+                else None
+            ),
+            "cursor_visible": bool(
+                self._visible and self._share_mode != "window"
+            ),
+        }
+
+    # ------------------------------------------------------------------
     # Cursor Control
     # ------------------------------------------------------------------
 
-    def move_cursor(self, x: int, y: int, *, trail: bool = False) -> None:
-        """Move AI virtual cursor to logical screen coordinates (x, y)."""
-        self._cursor_window.set_position(x, y)
-        if trail and self._visible:
-            self._annotation_window.add_trail_point(x, y)
+    def move_cursor(
+        self,
+        x: int,
+        y: int,
+        *,
+        trail: bool = False,
+        coord_space: Optional[str] = None,
+    ) -> None:
+        """Move AI virtual cursor to logical screen coordinates (x, y).
+
+        In `window` mode the cursor window remains hidden. In `region` mode,
+        pass `coord_space="region_local"` to automatically add the region offset.
+        """
+        gx, gy = int(x), int(y)
+        if (
+            self._share_mode == "region"
+            and self._region is not None
+            and coord_space == "region_local"
+        ):
+            gx += self._region[0]
+            gy += self._region[1]
+
+        self._cursor_window.set_position(gx, gy)
+        if trail and self._visible and self._share_mode != "window":
+            self._annotation_window.add_trail_point(gx, gy)
 
     def set_cursor_state(self, state: str, label: Optional[str] = None) -> None:
         """Update cursor visual state (`idle|observing|clicking|typing`)."""
         self._cursor_window.set_state(state, label=label)
+        if self._share_mode == "window":
+            # Keep cursor animations stopped while hidden in window mode
+            self._cursor_window.stop_animations()
+            self._annotation_window.set_window_status(state, label=label)
 
     def trigger_click_ripple(self) -> None:
         """Play click ripple feedback at the current cursor hotspot."""
+        if self._share_mode == "window":
+            self._annotation_window.set_window_status("clicking")
+            return
         self._cursor_window.trigger_click_ripple()
 
     # ------------------------------------------------------------------
@@ -136,11 +279,22 @@ class OverlayManager:
         if ttl_ms is None:
             ttl_ms = self._default_ttl_ms
 
+        ax = int(kwargs.get("x", 0) or 0)
+        ay = int(kwargs.get("y", 0) or 0)
+        # In region mode, automatically offset region-local coordinates to screen-logical
+        if (
+            self._share_mode == "region"
+            and self._region is not None
+            and kwargs.get("coord_space") != "screen_logical"
+        ):
+            ax += self._region[0]
+            ay += self._region[1]
+
         ann_id = self._annotation_window.upsert(
             normalized_op,
             ann_id=kwargs.get("id"),
-            x=int(kwargs.get("x", 0) or 0),
-            y=int(kwargs.get("y", 0) or 0),
+            x=ax,
+            y=ay,
             width=int(kwargs.get("width", 0) or 0),
             height=int(kwargs.get("height", 0) or 0),
             text=kwargs.get("text"),
@@ -152,12 +306,16 @@ class OverlayManager:
             anchor=str(kwargs.get("anchor") or "top-left"),
             ttl_ms=int(ttl_ms),
         )
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "id": ann_id,
             "op": normalized_op,
             "active_count": len(self._annotation_window.get_active_ids()),
         }
+        if self._share_mode == "window":
+            res["degraded"] = True
+            res["mode"] = "window"
+        return res
 
     def clear_annotations(
         self, ids: Optional[list[str]] = None
@@ -181,7 +339,9 @@ class OverlayManager:
         completes in XWayland before waiting for a fresh PipeWire frame.
         """
         self._visible = bool(visible)
-        self._cursor_window.set_visible_overlay(self._visible)
+        self._cursor_window.set_visible_overlay(
+            self._visible and self._share_mode != "window"
+        )
         self._annotation_window.set_visible_overlay(self._visible)
         # Process pending GTK draw/unmap events and flush+sync X11
         while Gtk.events_pending():
@@ -203,6 +363,20 @@ class OverlayManager:
         """Return compact JSON-serializable state of the overlay subsystem."""
         cx, cy = self._cursor_window.position
         return {
+            "share_mode": self._share_mode,
+            "region": (
+                {
+                    "x": self._region[0],
+                    "y": self._region[1],
+                    "width": self._region[2],
+                    "height": self._region[3],
+                }
+                if self._region is not None
+                else None
+            ),
+            "cursor_visible": bool(
+                self._visible and self._share_mode != "window"
+            ),
             "cursor_pos": [cx, cy],
             "cursor_state": self._cursor_window.state,
             "active_annotations": self._annotation_window.get_active_ids(),

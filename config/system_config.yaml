@@ -8,9 +8,13 @@ ipc:
   daemon_start_timeout_ms: 8000
 
 capture:
+  mode: "monitor"
   backend: "screencast_pipewire"
   restore_token_path: "~/.local/state/floating_ui/restore_token.json"
+  window_restore_token_path: "~/.local/state/floating_ui/window_restore_token.json"
   portal_timeout_sec: 15.0
+  reselect_cooldown_sec: 5.0
+  allowed_region: null
   default_max_width: 1280
   default_format: "webp"
   default_quality: 80
@@ -40,6 +44,7 @@ overlay:
   fps: 60
   default_ttl_ms: 5000
   high_contrast: true
+  show_region_border: true
 
 safety:
   max_actions_per_sec: 25

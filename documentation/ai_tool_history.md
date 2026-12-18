@@ -172,3 +172,30 @@
 ### 2. 영향 파일 (Affected Files)
 - `README.md`
 - `documentation/ai_tool_history.md`
+
+---
+
+## 2026-12-19 00:21 ~ 00:35 (KST) — 3중 화면 공유 스코프 (`window` / `region` / `monitor`) 아키텍처 구현
+
+### 1. 수행 활동 (Activity)
+- 창 단위 화면 공유 제한을 위한 기술 실측 조사 및 아키텍처·UI/UX·보안 기획 수립 후 3중 스코프(`monitor` | `window` | `region`) 구현 완료.
+- `config/system_config.yaml`·`config.py`: `capture.mode`, `window_restore_token_path`, `reselect_cooldown_sec`, `allowed_region`, `overlay.show_region_border` 추가.
+- `safety.py`: `allowed_region` 화이트리스트(`OUT_OF_ALLOWED_REGION`), `coord_space`(`screen_logical`|`window_local`|`region_local`), 단조 증가 `bounds_version` 및 `WINDOW_RESIZED` 검증 추가.
+- `daemon.py`: `monitor` / `window`(`PortalWindowSession` + `PortalRemoteDesktopInput`, `pad caps` 리사이즈 자동 동기화, `window_closed` 시 무팝업 스팸 차단, 캡처 시 0ms 오버레이 숨김 생략) / `region`(`allowed_region` 크롭 + 영역-로컬 좌표 변환) 3모드 통합 오케스트레이션 및 `_rpc_set_share_scope` 구현.
+- `mcp_server.py`: 신규 MCP 도구 `set_share_scope` 추가(총 12개 도구).
+- `cli_scope.py` & `pyproject.toml`: `floating-ui-scope` CLI (`--window`, `--reselect`, `--region X,Y,W,H`, `--monitor`, `--status`) 추가.
+- `README.md` 한국어/영어 사용법 갱신.
+
+### 2. 변경 사유 및 맥락 (Reason/Context)
+- 사용자가 전체 화면 대신 특정 창(`window`) 또는 지정 영역(`region`)으로만 AI의 화면 관찰 및 입력 범위를 안전하게 격리할 수 있도록 기능 확장.
+
+### 3. 영향 파일 목록 (Affected Files)
+- `config/system_config.yaml`
+- `pyproject.toml`
+- `src/floating_ui/config.py`
+- `src/floating_ui/safety.py`
+- `src/floating_ui/daemon.py`
+- `src/floating_ui/mcp_server.py`
+- `src/floating_ui/cli_scope.py` (신규)
+- `README.md`
+- `documentation/ai_tool_history.md`

@@ -845,18 +845,31 @@ class ScreenCaptureManager:
         skip_if_unchanged: bool = True,
         show_grid: bool = False,
         save_path: str | None = None,
+        allowed_region: dict[str, int] | list[int] | tuple[int, int, int, int] | None = None,
+        coord_space: str | None = None,
     ) -> dict[str, Any]:
-        """PIL Image로부터 크롭·리사이즈·diff·인코딩을 수행 (단위 테스트 및 내부 공용)."""
+        """PIL Image로부터 허용 영역 격리·크롭·리사이즈·diff·인코딩을 수행 (단위 테스트 및 내부 공용)."""
         eff_fmt = (fmt or self._default_format).lower()
         eff_quality = int(quality if quality is not None else self._default_quality)
         eff_max_width = (
             int(max_width) if max_width is not None else self._default_max_width
         )
 
-        orig_w, orig_h = img.size
+        full_w, full_h = img.size
+        work = img.convert("RGB")
+
+        parsed_allowed = self._parse_region(allowed_region, full_w, full_h)
+        if parsed_allowed is not None:
+            ax, ay, aw, ah = parsed_allowed
+            work = work.crop((ax, ay, ax + aw, ay + ah))
+            orig_w, orig_h = work.size
+            eff_coord_space = coord_space or "region_local"
+        else:
+            orig_w, orig_h = full_w, full_h
+            eff_coord_space = coord_space or "screen_logical"
+
         parsed_region = self._parse_region(region, orig_w, orig_h)
 
-        work = img.convert("RGB")
         if parsed_region is not None:
             rx, ry, rw, rh = parsed_region
             work = work.crop((rx, ry, rx + rw, ry + rh))
@@ -881,6 +894,7 @@ class ScreenCaptureManager:
         thumb_bytes, img_hash = self._compute_fingerprint(work)
         cache_key = (
             bool(include_overlay),
+            parsed_allowed,
             parsed_region,
             eff_max_width if parsed_region is None else max_width,
             eff_fmt,
@@ -904,6 +918,7 @@ class ScreenCaptureManager:
                     "sent_size": [sent_w, sent_h],
                     "scale_x": scale_x,
                     "scale_y": scale_y,
+                    "coord_space": eff_coord_space,
                 }
             self._diff_cache[cache_key] = (
                 thumb_bytes,
@@ -933,6 +948,7 @@ class ScreenCaptureManager:
             "scale_y": scale_y,
             "hash": img_hash,
             "bytes": len(raw_bytes),
+            "coord_space": eff_coord_space,
         }
 
     def capture(
@@ -945,6 +961,8 @@ class ScreenCaptureManager:
         skip_if_unchanged: bool = True,
         show_grid: bool = False,
         save_path: str | None = None,
+        allowed_region: dict[str, int] | list[int] | tuple[int, int, int, int] | None = None,
+        coord_space: str | None = None,
     ) -> dict[str, Any]:
         """PipeWire 상주 스트림의 최신 프레임에서 스크린샷을 추출합니다."""
         with self._lock:
@@ -982,4 +1000,6 @@ class ScreenCaptureManager:
             skip_if_unchanged=skip_if_unchanged,
             show_grid=show_grid,
             save_path=save_path,
+            allowed_region=allowed_region,
+            coord_space=coord_space,
         )

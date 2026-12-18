@@ -238,6 +238,34 @@ def _build_tools() -> list[types.Tool]:
             },
         ),
         types.Tool(
+            name="set_share_scope",
+            description="Switch share scope between 'monitor' (full screen), 'window' (OS-isolated window via GNOME picker), and 'region' (allowed_region crop+whitelist).",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["monitor", "window", "region"]},
+                    "region": {
+                        "type": "object",
+                        "description": "Required when mode='region': {x, y, width, height} in logical screen pixels.",
+                        "properties": {
+                            "x": {"type": "integer"},
+                            "y": {"type": "integer"},
+                            "width": {"type": "integer", "minimum": 1},
+                            "height": {"type": "integer", "minimum": 1},
+                        },
+                        "required": ["x", "y", "width", "height"],
+                    },
+                    "reselect": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "When mode='window', force opening GNOME window picker dialog.",
+                    },
+                },
+                "required": ["mode"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
             name="emergency_stop",
             description="Check status, activate, or resume the emergency input kill switch.",
             input_schema={

@@ -20,6 +20,7 @@ dependencies = [
 floating-ui-daemon = "floating_ui.daemon:main"
 floating-ui-mcp = "floating_ui.mcp_server:main"
 floating-ui-stop = "floating_ui.cli_stop:main"
+floating-ui-scope = "floating_ui.cli_scope:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

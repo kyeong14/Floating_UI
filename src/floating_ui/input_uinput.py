@@ -376,6 +376,8 @@ class UInputController:
     예외·종료 시 stuck key/button을 원천 차단합니다.
     """
 
+    coord_space: str = "screen_logical"
+
     def __init__(
         self,
         uinput_path: str = "/dev/uinput",

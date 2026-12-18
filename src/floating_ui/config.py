@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -31,10 +31,24 @@ class IPCConfig(BaseModel):
         return _expand_path(self.pid_path)
 
 
+class AllowedRegion(BaseModel):
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}
+
+
 class CaptureConfig(BaseModel):
+    mode: Literal["monitor", "window", "region"] = "monitor"
     backend: str = "screencast_pipewire"
     restore_token_path: str = "~/.local/state/floating_ui/restore_token.json"
+    window_restore_token_path: str = "~/.local/state/floating_ui/window_restore_token.json"
     portal_timeout_sec: float = 15.0
+    reselect_cooldown_sec: float = 5.0
+    allowed_region: AllowedRegion | None = None
     default_max_width: int = 1280
     default_format: str = "webp"
     default_quality: int = 80
@@ -50,6 +64,9 @@ class CaptureConfig(BaseModel):
 
     def resolved_restore_token_path(self) -> str:
         return _expand_path(self.restore_token_path)
+
+    def resolved_window_restore_token_path(self) -> str:
+        return _expand_path(self.window_restore_token_path)
 
 
 class InputConfig(BaseModel):
@@ -69,6 +86,7 @@ class OverlayConfig(BaseModel):
     fps: int = 60
     default_ttl_ms: int = 5000
     high_contrast: bool = True
+    show_region_border: bool = True
 
 
 class BlockedRegion(BaseModel):

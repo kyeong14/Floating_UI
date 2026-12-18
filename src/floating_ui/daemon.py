@@ -75,6 +75,18 @@ class FloatingUIDaemon:
         self.ipc: IPCServer | None = None
         self.esc_monitor: Any = None
 
+        # 3-mode share scope state ("monitor" | "window" | "region")
+        self.share_mode: str = str(config.capture.mode)
+        self.allowed_region: dict[str, int] | None = (
+            config.capture.allowed_region.to_dict() if config.capture.allowed_region is not None else None
+        )
+        self.window_session: Any = None
+        self.window_input: Any = None
+        self._window_lock = threading.Lock()
+        self._window_init_thread: threading.Thread | None = None
+        self._last_reselect_ts: float = 0.0
+        self._session_state: str = "initializing" if enable_capture else "disabled"
+
         self._loop: GLib.MainLoop | None = None
         self._capture_lock = threading.Lock()
         self._capture_init_thread: threading.Thread | None = None
@@ -145,32 +157,27 @@ class FloatingUIDaemon:
             self._last_banner_stopped = True
             self.overlay.set_emergency_banner(True)
 
-        # 3. ScreenCast PipeWire capture (initialized asynchronously so IPC comes up immediately)
-        if self.enable_capture:
-            import inspect
+        # 3. Share scope initialization (monitor / region / window)
+        if self.share_mode == "region" and self.allowed_region is not None:
+            self.safety.set_share_mode("region", allowed_region=self.allowed_region)
+            self.cursor_x = self.allowed_region["width"] // 2
+            self.cursor_y = self.allowed_region["height"] // 2
+            if self.uinput is not None:
+                gx, gy = self._to_global_coords(self.cursor_x, self.cursor_y)
+                self.uinput.move_abs(gx, gy)
+            self._apply_overlay_share_mode("region", region=self.allowed_region)
+        elif self.share_mode == "window":
+            self.safety.set_share_mode("window", window_size=None)
+            self._apply_overlay_share_mode("window")
+        else:
+            self.share_mode = "monitor"
+            self.safety.set_share_mode("monitor")
 
-            cap_kwargs: dict[str, Any] = {
-                "restore_token_path": self.config.capture.resolved_restore_token_path(),
-                "default_max_width": self.config.capture.default_max_width,
-                "default_format": self.config.capture.default_format,
-                "default_quality": self.config.capture.default_quality,
-                "diff_mad_threshold": self.config.capture.diff_mad_threshold,
-                "auto_reconnect": self.config.capture.auto_reconnect,
-                "reconnect_delay_sec": self.config.capture.reconnect_delay_sec,
-                "max_reconnect_attempts": self.config.capture.max_reconnect_attempts,
-                "portal_timeout_sec": self.config.capture.portal_timeout_sec,
-                "webp_method": self.config.capture.webp_method,
-                "resize_filter": self.config.capture.resize_filter,
-            }
-            valid_params = inspect.signature(ScreenCaptureManager.__init__).parameters
-            cap_kwargs = {k: v for k, v in cap_kwargs.items() if k in valid_params}
-            self.capture = ScreenCaptureManager(**cap_kwargs)
-            self._capture_init_thread = threading.Thread(
-                target=self._init_capture_background,
-                name="capture-init",
-                daemon=True,
-            )
-            self._capture_init_thread.start()
+        if self.enable_capture:
+            if self.share_mode == "window":
+                self._start_window_session_async(force_reselect=False)
+            else:
+                self._start_monitor_capture_async()
 
         # 4. Unix Domain Socket IPC server
         self.ipc = IPCServer(
@@ -217,16 +224,69 @@ class FloatingUIDaemon:
         finally:
             self._cleanup()
 
+    def _apply_overlay_share_mode(self, mode: str, region: dict[str, int] | None = None) -> None:
+        if self.overlay is None:
+            return
+        if hasattr(self.overlay, "set_share_mode"):
+            try:
+                self.overlay.set_share_mode(
+                    mode=mode,
+                    region=region,
+                    show_region_border=self.config.overlay.show_region_border,
+                )
+            except TypeError:
+                self.overlay.set_share_mode(mode, region=region)
+            self._pump_gtk_events()
+
+    def _start_monitor_capture_async(self) -> None:
+        if not self.enable_capture:
+            return
+        if self.capture is None:
+            import inspect
+
+            cap_kwargs: dict[str, Any] = {
+                "restore_token_path": self.config.capture.resolved_restore_token_path(),
+                "default_max_width": self.config.capture.default_max_width,
+                "default_format": self.config.capture.default_format,
+                "default_quality": self.config.capture.default_quality,
+                "diff_mad_threshold": self.config.capture.diff_mad_threshold,
+                "auto_reconnect": self.config.capture.auto_reconnect,
+                "reconnect_delay_sec": self.config.capture.reconnect_delay_sec,
+                "max_reconnect_attempts": self.config.capture.max_reconnect_attempts,
+                "portal_timeout_sec": self.config.capture.portal_timeout_sec,
+                "webp_method": self.config.capture.webp_method,
+                "resize_filter": self.config.capture.resize_filter,
+            }
+            valid_params = inspect.signature(ScreenCaptureManager.__init__).parameters
+            cap_kwargs = {k: v for k, v in cap_kwargs.items() if k in valid_params}
+            self.capture = ScreenCaptureManager(**cap_kwargs)
+        if self.capture.is_ready():
+            self._session_state = "ready"
+            return
+        if self._capture_init_thread is None or not self._capture_init_thread.is_alive():
+            self._session_state = "initializing"
+            self._capture_init_thread = threading.Thread(
+                target=self._init_capture_background,
+                name="capture-init",
+                daemon=True,
+            )
+            self._capture_init_thread.start()
+
     def _init_capture_background(self) -> None:
         if self.capture is None:
             return
         with self._capture_lock:
             if self.capture.is_ready():
+                self._session_state = "ready"
                 return
             try:
                 ok = self.capture.start(timeout_sec=self.config.capture.portal_timeout_sec)
+                if self.share_mode != "window":
+                    self._session_state = "ready" if ok else "reapproval_required"
                 logger.info("Background ScreenCast capture init finished: ready=%s", ok)
             except Exception as exc:
+                if self.share_mode != "window":
+                    self._session_state = "reapproval_required"
                 logger.warning("Background ScreenCast capture init failed: %s", exc)
 
     def _check_capture_ready_nonblocking(self) -> bool:
@@ -234,6 +294,7 @@ class FloatingUIDaemon:
         if self.capture is None:
             return False
         if self.capture.is_ready():
+            self._session_state = "ready"
             return True
         if self._capture_init_thread is None or not self._capture_init_thread.is_alive():
             self._capture_init_thread = threading.Thread(
@@ -243,6 +304,139 @@ class FloatingUIDaemon:
             )
             self._capture_init_thread.start()
         return False
+
+    def _on_window_bounds_changed(self, width: int, height: int) -> None:
+        def _apply() -> bool:
+            if self.share_mode == "window":
+                self.safety.update_window_bounds(width, height)
+                self.cursor_x = max(0, min(self.cursor_x, max(0, width - 1)))
+                self.cursor_y = max(0, min(self.cursor_y, max(0, height - 1)))
+            return False
+
+        GLib.idle_add(_apply)
+
+    def _on_window_session_closed(self, reason: str = "closed") -> None:
+        def _apply() -> bool:
+            logger.warning("Window share session closed (%s); disabling auto-repopup.", reason)
+            self._release_all_inputs()
+            if self.share_mode == "window":
+                self._session_state = "window_closed"
+                self.safety.window_bounds = None
+                self.safety.bounds_version += 1
+            return False
+
+        GLib.idle_add(_apply)
+
+    def _stop_window_session(self) -> None:
+        if self.window_input is not None:
+            try:
+                self.window_input.release_all()
+                self.window_input.close()
+            except Exception:
+                pass
+            self.window_input = None
+        if self.window_session is not None:
+            try:
+                self.window_session.stop()
+            except Exception:
+                pass
+            self.window_session = None
+
+    def _start_window_session_async(self, force_reselect: bool = False) -> None:
+        import inspect
+
+        from floating_ui.portal_window_session import PortalRemoteDesktopInput, PortalWindowSession
+
+        self._session_state = "awaiting_selection" if force_reselect else "initializing"
+        if force_reselect:
+            self._last_reselect_ts = time.monotonic()
+
+        def _worker() -> None:
+            with self._window_lock:
+                try:
+                    if force_reselect or self.window_session is None:
+                        self._stop_window_session()
+                        ws_kwargs: dict[str, Any] = {
+                            "restore_token_path": self.config.capture.resolved_window_restore_token_path(),
+                            "default_max_width": self.config.capture.default_max_width,
+                            "default_format": self.config.capture.default_format,
+                            "default_quality": self.config.capture.default_quality,
+                            "diff_mad_threshold": self.config.capture.diff_mad_threshold,
+                            "webp_method": self.config.capture.webp_method,
+                            "resize_filter": self.config.capture.resize_filter,
+                            "on_bounds_changed": self._on_window_bounds_changed,
+                            "on_session_closed": self._on_window_session_closed,
+                        }
+                        valid = inspect.signature(PortalWindowSession.__init__).parameters
+                        ws_kwargs = {k: v for k, v in ws_kwargs.items() if k in valid}
+                        self.window_session = PortalWindowSession(**ws_kwargs)
+
+                    ok = self.window_session.start(
+                        timeout_sec=max(30.0, self.config.capture.portal_timeout_sec),
+                        force_reselect=force_reselect,
+                    )
+                    if ok and self.share_mode == "window":
+                        w, h = self.window_session.get_window_size()
+                        self.window_input = PortalRemoteDesktopInput(self.window_session)
+
+                        def _on_ready() -> bool:
+                            if self.share_mode == "window":
+                                self.safety.update_window_bounds(w, h)
+                                self.cursor_x = w // 2
+                                self.cursor_y = h // 2
+                                self._session_state = "ready"
+                            return False
+
+                        GLib.idle_add(_on_ready)
+                        logger.info("PortalWindowSession ready: %dx%d", w, h)
+                    else:
+                        if self.share_mode == "window":
+                            self._session_state = "reapproval_required"
+                        logger.warning("PortalWindowSession did not become ready (ok=%s)", ok)
+                except Exception as exc:
+                    if self.share_mode == "window":
+                        self._session_state = "reapproval_required"
+                    logger.warning("PortalWindowSession init failed: %s", exc)
+
+        self._window_init_thread = threading.Thread(
+            target=_worker,
+            name="window-session-init",
+            daemon=True,
+        )
+        self._window_init_thread.start()
+
+    def _release_all_inputs(self) -> None:
+        if self.uinput is not None:
+            try:
+                self.uinput.release_all()
+            except Exception:
+                pass
+        if self.window_input is not None:
+            try:
+                self.window_input.release_all()
+            except Exception:
+                pass
+
+    def _require_active_input(self) -> Any:
+        if self.share_mode == "window":
+            if self._session_state == "window_closed":
+                raise SafetyError(
+                    "WINDOW_CLOSED",
+                    "Shared window was closed. Call set_share_scope(mode='window', reselect=True) to pick a new window.",
+                )
+            if self.window_input is None or self.window_session is None or not self.window_session.is_ready():
+                raise SafetyError(
+                    "WINDOW_UNAVAILABLE",
+                    f"Window share session is not ready (state={self._session_state}).",
+                )
+            return self.window_input
+        assert self.uinput is not None
+        return self.uinput
+
+    def _to_global_coords(self, x: int, y: int) -> tuple[int, int]:
+        if self.share_mode == "region" and self.allowed_region is not None:
+            return (self.allowed_region["x"] + x, self.allowed_region["y"] + y)
+        return (x, y)
 
     def _write_pid_file(self) -> None:
         try:
@@ -261,8 +455,7 @@ class FloatingUIDaemon:
     def _on_double_esc_trigger(self, backend: str = "unknown") -> None:
         logger.warning("Double-ESC detected (%s): activating emergency stop.", backend)
         self.safety.trigger_emergency_stop(f"double_esc:{backend}", write_stop_file=True)
-        if self.uinput is not None:
-            self.uinput.release_all()
+        self._release_all_inputs()
         if self.overlay is not None:
             self.overlay.set_emergency_banner(True, reason="double_esc")
             self._last_banner_stopped = True
@@ -271,8 +464,7 @@ class FloatingUIDaemon:
     def _on_sigusr1(self) -> bool:
         logger.warning("Received SIGUSR1: activating emergency stop.")
         self.safety.trigger_emergency_stop("SIGUSR1", write_stop_file=True)
-        if self.uinput is not None:
-            self.uinput.release_all()
+        self._release_all_inputs()
         if self.overlay is not None:
             self.overlay.set_emergency_banner(True, reason="SIGUSR1")
             self._last_banner_stopped = True
@@ -290,15 +482,14 @@ class FloatingUIDaemon:
         stopped = self.safety.is_stopped()
         if stopped != self._last_banner_stopped:
             self._last_banner_stopped = stopped
-            if stopped and self.uinput is not None:
-                self.uinput.release_all()
+            if stopped:
+                self._release_all_inputs()
             if self.overlay is not None:
                 self.overlay.set_emergency_banner(stopped)
         return True
 
     def _on_client_disconnect(self) -> None:
-        if self.uinput is not None:
-            self.uinput.release_all()
+        self._release_all_inputs()
 
     def _cleanup(self) -> None:
         if self._shutting_down:
@@ -315,6 +506,7 @@ class FloatingUIDaemon:
                 self.ipc.stop()
             except Exception:
                 pass
+        self._stop_window_session()
         if self.uinput is not None:
             try:
                 self.uinput.release_all()
@@ -350,17 +542,26 @@ class FloatingUIDaemon:
             Gtk.main_iteration_do(False)
 
     def _smooth_move_to(self, target_x: int, target_y: int, duration_ms: int) -> None:
-        """Interpolate cursor smoothly (distance-proportional) while syncing uinput and overlay 1:1."""
-        assert self.uinput is not None
+        """Interpolate cursor smoothly (distance-proportional) while syncing active input and overlay 1:1."""
+        backend = self._require_active_input()
         start_x, start_y = self.cursor_x, self.cursor_y
+
+        def _emit_pos(lx: int, ly: int) -> None:
+            if self.share_mode == "window":
+                backend.move_abs(lx, ly)
+                self.cursor_x, self.cursor_y = lx, ly
+            else:
+                gx, gy = self._to_global_coords(lx, ly)
+                backend.move_abs(gx, gy)
+                self.cursor_x, self.cursor_y = lx, ly
+                if self.overlay is not None:
+                    self.overlay.move_cursor(gx, gy)
+                    self._pump_gtk_events()
+
         dist = math.hypot(target_x - start_x, target_y - start_y)
         eff_duration = min(duration_ms, int(round(dist * 0.18))) if duration_ms > 0 else 0
         if eff_duration <= 10 or dist < 12.0 or (start_x == target_x and start_y == target_y):
-            self.uinput.move_abs(target_x, target_y)
-            self.cursor_x, self.cursor_y = target_x, target_y
-            if self.overlay is not None:
-                self.overlay.move_cursor(target_x, target_y)
-                self._pump_gtk_events()
+            _emit_pos(target_x, target_y)
             return
 
         step_ms = max(8, self.config.input.move_step_ms)
@@ -375,11 +576,7 @@ class FloatingUIDaemon:
             eased = 1.0 - (1.0 - t) ** 3
             ix = round(start_x + (target_x - start_x) * eased)
             iy = round(start_y + (target_y - start_y) * eased)
-            self.uinput.move_abs(ix, iy)
-            self.cursor_x, self.cursor_y = ix, iy
-            if self.overlay is not None:
-                self.overlay.move_cursor(ix, iy)
-                self._pump_gtk_events()
+            _emit_pos(ix, iy)
             if i < steps:
                 time.sleep(step_sec)
 
@@ -435,8 +632,21 @@ class FloatingUIDaemon:
             }
             for m in self.screen_bounds.monitors
         ]
+        if self.share_mode == "window":
+            cap_ready = bool(self.window_session and self.window_session.is_ready())
+            win_size = list(self.safety.window_bounds) if self.safety.window_bounds else None
+        else:
+            cap_ready = bool(self.capture and self.capture.is_ready())
+            win_size = None
+
         return {
             "ok": True,
+            "share_mode": self.share_mode,
+            "coord_space": self.safety.coord_space,
+            "window_size": win_size,
+            "allowed_region": self.allowed_region,
+            "bounds_version": self.safety.bounds_version,
+            "session_state": "ready" if cap_ready else self._session_state,
             "screen": {
                 "min_x": self.screen_bounds.min_x,
                 "min_y": self.screen_bounds.min_y,
@@ -447,27 +657,130 @@ class FloatingUIDaemon:
             "cursor": [self.cursor_x, self.cursor_y],
             "cursor_state": overlay_state.get("cursor_state", "idle"),
             "active_annotations": overlay_state.get("active_annotations", []),
-            "capture_ready": bool(self.capture and self.capture.is_ready()),
+            "capture_ready": cap_ready,
             "safety": self._build_safety_status(),
+        }
+
+    def _rpc_set_share_scope(self, params: dict[str, Any]) -> dict[str, Any]:
+        mode = str(params.get("mode", "")).lower()
+        if mode not in ("monitor", "window", "region"):
+            return {
+                "ok": False,
+                "err": "INVALID_PARAMS",
+                "msg": "mode must be one of 'monitor', 'window', 'region'.",
+            }
+        reselect = bool(params.get("reselect", False))
+        self._release_all_inputs()
+
+        if mode == "region":
+            region = params.get("region")
+            if not isinstance(region, dict):
+                return {
+                    "ok": False,
+                    "err": "INVALID_REGION",
+                    "msg": "region {x, y, width, height} is required when mode='region'.",
+                }
+            self._stop_window_session()
+            self.safety.set_share_mode("region", allowed_region=region)
+            assert self.safety.allowed_region is not None
+            self.share_mode = "region"
+            self.allowed_region = dict(self.safety.allowed_region)
+            self.cursor_x = self.allowed_region["width"] // 2
+            self.cursor_y = self.allowed_region["height"] // 2
+            if self.uinput is not None:
+                gx, gy = self._to_global_coords(self.cursor_x, self.cursor_y)
+                self.uinput.move_abs(gx, gy)
+            self._apply_overlay_share_mode("region", region=self.allowed_region)
+            self._start_monitor_capture_async()
+            return {
+                "ok": True,
+                "mode": "region",
+                "coord_space": self.safety.coord_space,
+                "allowed_region": self.allowed_region,
+                "bounds_version": self.safety.bounds_version,
+            }
+
+        if mode == "monitor":
+            self._stop_window_session()
+            self.share_mode = "monitor"
+            self.allowed_region = None
+            self.safety.set_share_mode("monitor")
+            self.cursor_x = self.screen_bounds.min_x + self.screen_bounds.width // 2
+            self.cursor_y = self.screen_bounds.min_y + self.screen_bounds.height // 2
+            if self.uinput is not None:
+                self.uinput.move_abs(self.cursor_x, self.cursor_y)
+            self._apply_overlay_share_mode("monitor")
+            self._start_monitor_capture_async()
+            return {
+                "ok": True,
+                "mode": "monitor",
+                "coord_space": self.safety.coord_space,
+                "bounds_version": self.safety.bounds_version,
+            }
+
+        # mode == "window"
+        if self._window_init_thread is not None and self._window_init_thread.is_alive():
+            return {
+                "ok": False,
+                "err": "APPROVAL_IN_PROGRESS",
+                "msg": "Window selection approval is already in progress.",
+            }
+        if (
+            self.share_mode == "window"
+            and not reselect
+            and self.window_session is not None
+            and self.window_session.is_ready()
+        ):
+            w, h = self.window_session.get_window_size()
+            return {
+                "ok": True,
+                "mode": "window",
+                "status": "ready",
+                "coord_space": self.safety.coord_space,
+                "window_size": [w, h],
+                "bounds_version": self.safety.bounds_version,
+            }
+
+        if (
+            reselect
+            and self._session_state not in ("window_closed", "reapproval_required")
+            and self._last_reselect_ts > 0
+            and (time.monotonic() - self._last_reselect_ts) < self.config.capture.reselect_cooldown_sec
+        ):
+            return {
+                "ok": False,
+                "err": "RESELECT_COOLDOWN",
+                "msg": f"Wait {self.config.capture.reselect_cooldown_sec}s between window reselection requests.",
+            }
+
+        # Pause monitor capture stream while switching to OS-isolated window share
+        if self.capture is not None:
+            try:
+                self.capture.stop()
+            except Exception:
+                pass
+        self.share_mode = "window"
+        self.allowed_region = None
+        self.safety.set_share_mode("window", window_size=None)
+        self._apply_overlay_share_mode("window")
+        if self.enable_capture:
+            self._start_window_session_async(force_reselect=reselect)
+        return {
+            "ok": True,
+            "mode": "window",
+            "status": "awaiting_selection",
+            "coord_space": self.safety.coord_space,
+            "bounds_version": self.safety.bounds_version,
         }
 
     def _rpc_capture_screen(self, params: dict[str, Any]) -> dict[str, Any]:
         self.safety.reset_consecutive_counter()
-        if not self.enable_capture or self.capture is None:
+        if not self.enable_capture:
             return {"ok": False, "err": "CAPTURE_DISABLED", "msg": "Screen capture is disabled."}
 
         region = params.get("region")
         if region is not None:
             self.safety.check_region(region)
-
-        if not self._check_capture_ready_nonblocking():
-            cap_status = self.capture.get_status() if hasattr(self.capture, "get_status") else {}
-            return {
-                "ok": False,
-                "err": "CAPTURE_NOT_READY",
-                "msg": "ScreenCast portal session is not ready (initializing or awaiting user approval).",
-                "capture_status": cap_status,
-            }
 
         include_overlay = bool(params.get("include_overlay", False))
         raw_max_width = params.get("max_width")
@@ -478,8 +791,72 @@ class FloatingUIDaemon:
         show_grid = bool(params.get("show_grid", False))
         save_path = params.get("save_path")
 
+        # --- WINDOW MODE: OS-isolated window stream, 0ms overlay hide skip ---
+        if self.share_mode == "window":
+            if self._session_state == "window_closed":
+                return {
+                    "ok": False,
+                    "err": "WINDOW_CLOSED",
+                    "msg": "Shared window was closed. Call set_share_scope(mode='window', reselect=True).",
+                    "session_state": self._session_state,
+                }
+            if self.window_session is None or not self.window_session.is_ready():
+                ws_status = self.window_session.get_status() if self.window_session and hasattr(self.window_session, "get_status") else {}
+                return {
+                    "ok": False,
+                    "err": "CAPTURE_NOT_READY",
+                    "msg": f"Window share session is not ready (state={self._session_state}).",
+                    "session_state": self._session_state,
+                    "capture_status": ws_status,
+                }
+            result = self.window_session.capture(
+                region=region,
+                include_overlay=include_overlay,
+                max_width=max_width,
+                fmt=fmt,
+                quality=quality,
+                skip_if_unchanged=skip_if_unchanged,
+                show_grid=show_grid,
+                save_path=save_path,
+            )
+            if result.get("ok"):
+                result["cursor"] = [self.cursor_x, self.cursor_y]
+                result["coord_space"] = self.safety.coord_space
+                result["bounds_version"] = self.safety.bounds_version
+            return result
+
+        # --- MONITOR / REGION MODE ---
+        if self.capture is None:
+            return {"ok": False, "err": "CAPTURE_DISABLED", "msg": "Screen capture is disabled."}
+
+        if not self._check_capture_ready_nonblocking():
+            cap_status = self.capture.get_status() if hasattr(self.capture, "get_status") else {}
+            return {
+                "ok": False,
+                "err": "CAPTURE_NOT_READY",
+                "msg": "ScreenCast portal session is not ready (initializing or awaiting user approval).",
+                "capture_status": cap_status,
+            }
+
+        import inspect
+
+        cap_extra: dict[str, Any] = {}
+        eff_region = region
+        if self.share_mode == "region" and self.allowed_region is not None:
+            if "allowed_region" in inspect.signature(self.capture.capture).parameters:
+                cap_extra["allowed_region"] = self.allowed_region
+            else:
+                if eff_region is None:
+                    eff_region = dict(self.allowed_region)
+                else:
+                    eff_region = {
+                        "x": self.allowed_region["x"] + int(eff_region["x"]),
+                        "y": self.allowed_region["y"] + int(eff_region["y"]),
+                        "width": int(eff_region["width"]),
+                        "height": int(eff_region["height"]),
+                    }
+
         if self.overlay is not None and not include_overlay:
-            # Capture prev_seq BEFORE hiding overlay so immediate PipeWire damage frames are never missed
             prev_seq = self.capture.get_frame_seq()
             self.overlay.set_visibility(False)
             self._pump_gtk_events()
@@ -491,7 +868,7 @@ class FloatingUIDaemon:
                 if not got_new and self.config.capture.hide_overlay_fallback_delay_ms > 0:
                     time.sleep(self.config.capture.hide_overlay_fallback_delay_ms / 1000.0)
                 result = self.capture.capture(
-                    region=region,
+                    region=eff_region,
                     include_overlay=False,
                     max_width=max_width,
                     fmt=fmt,
@@ -499,13 +876,14 @@ class FloatingUIDaemon:
                     skip_if_unchanged=skip_if_unchanged,
                     show_grid=show_grid,
                     save_path=save_path,
+                    **cap_extra,
                 )
             finally:
                 self.overlay.set_visibility(True)
                 self._pump_gtk_events()
         else:
             result = self.capture.capture(
-                region=region,
+                region=eff_region,
                 include_overlay=include_overlay,
                 max_width=max_width,
                 fmt=fmt,
@@ -513,10 +891,13 @@ class FloatingUIDaemon:
                 skip_if_unchanged=skip_if_unchanged,
                 show_grid=show_grid,
                 save_path=save_path,
+                **cap_extra,
             )
 
         if result.get("ok"):
             result["cursor"] = [self.cursor_x, self.cursor_y]
+            result["coord_space"] = self.safety.coord_space
+            result["bounds_version"] = self.safety.bounds_version
         return result
 
     def _rpc_move_cursor(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -525,12 +906,13 @@ class FloatingUIDaemon:
         state = params.get("state")
         label = params.get("label")
         duration_ms = int(params.get("duration_ms", self.config.input.move_duration_ms))
+        expected_bv = params.get("expected_bounds_version")
 
         if x is not None or y is not None:
             if x is None or y is None:
                 return {"ok": False, "err": "INVALID_PARAMS", "msg": "Both x and y must be provided together."}
             ix, iy = int(x), int(y)
-            self.safety.check_coords(ix, iy)
+            self.safety.check_coords(ix, iy, expected_bounds_version=expected_bv)
             self.safety.check_and_record_action(is_click=False)
             if self.overlay is not None and state:
                 self.overlay.set_cursor_state(str(state), label=label)
@@ -543,12 +925,13 @@ class FloatingUIDaemon:
         return {"ok": True, "pos": [self.cursor_x, self.cursor_y]}
 
     def _rpc_click(self, params: dict[str, Any]) -> dict[str, Any]:
-        assert self.uinput is not None
+        backend = self._require_active_input()
         x = params.get("x")
         y = params.get("y")
         button = str(params.get("button", "left"))
         count = int(params.get("count", 1))
         modifiers = params.get("modifiers") or []
+        expected_bv = params.get("expected_bounds_version")
 
         if count < 1 or count > 3:
             return {"ok": False, "err": "INVALID_PARAMS", "msg": "count must be 1, 2, or 3."}
@@ -560,15 +943,21 @@ class FloatingUIDaemon:
             if x is None or y is None:
                 return {"ok": False, "err": "INVALID_PARAMS", "msg": "Both x and y must be provided together."}
             ix, iy = int(x), int(y)
-            self.safety.check_coords(ix, iy)
+            self.safety.check_coords(ix, iy, expected_bounds_version=expected_bv)
         else:
             ix, iy = self.cursor_x, self.cursor_y
-            self.safety.check_coords(ix, iy)
+            self.safety.check_coords(ix, iy, expected_bounds_version=expected_bv)
 
         self.safety.check_and_record_action(is_click=True)
 
-        if ix != self.cursor_x or iy != self.cursor_y:
+        if ix != self.cursor_x or iy != self.cursor_y or self.share_mode == "window":
             self._smooth_move_to(ix, iy, self.config.input.move_duration_ms)
+        else:
+            gx, gy = self._to_global_coords(ix, iy)
+            backend.move_abs(gx, gy)
+            if self.overlay is not None:
+                self.overlay.move_cursor(gx, gy)
+                self._pump_gtk_events()
 
         if self.overlay is not None:
             self.overlay.set_cursor_state("clicking")
@@ -576,7 +965,7 @@ class FloatingUIDaemon:
             self._pump_gtk_events()
 
         try:
-            self.uinput.click(button=button, count=count, modifiers=modifiers or None)
+            backend.click(button=button, count=count, modifiers=modifiers or None)
         finally:
             if self.overlay is not None:
                 self.overlay.set_cursor_state("idle")
@@ -585,14 +974,15 @@ class FloatingUIDaemon:
         return {"ok": True, "pos": [self.cursor_x, self.cursor_y]}
 
     def _rpc_drag(self, params: dict[str, Any]) -> dict[str, Any]:
-        assert self.uinput is not None
+        backend = self._require_active_input()
         sx, sy = int(params["start_x"]), int(params["start_y"])
         ex, ey = int(params["end_x"]), int(params["end_y"])
         button = str(params.get("button", "left"))
         duration_ms = int(params.get("duration_ms", 300))
+        expected_bv = params.get("expected_bounds_version")
 
-        self.safety.check_coords(sx, sy)
-        self.safety.check_coords(ex, ey)
+        self.safety.check_coords(sx, sy, expected_bounds_version=expected_bv)
+        self.safety.check_coords(ex, ey, expected_bounds_version=expected_bv)
         self.safety.check_and_record_action(is_click=True)
 
         self._smooth_move_to(sx, sy, min(120, self.config.input.move_duration_ms))
@@ -600,13 +990,13 @@ class FloatingUIDaemon:
             self.overlay.set_cursor_state("clicking")
             self._pump_gtk_events()
 
-        self.uinput.mouse_down(button=button)
+        backend.mouse_down(button=button)
         try:
             time.sleep(self.config.input.action_delay_ms / 1000.0)
             self._smooth_move_to(ex, ey, duration_ms)
             time.sleep(self.config.input.action_delay_ms / 1000.0)
         finally:
-            self.uinput.mouse_up(button=button)
+            backend.mouse_up(button=button)
             if self.overlay is not None:
                 self.overlay.set_cursor_state("idle")
                 self._pump_gtk_events()
@@ -614,17 +1004,18 @@ class FloatingUIDaemon:
         return {"ok": True, "pos": [self.cursor_x, self.cursor_y]}
 
     def _rpc_scroll(self, params: dict[str, Any]) -> dict[str, Any]:
-        assert self.uinput is not None
+        backend = self._require_active_input()
         dx = int(params.get("dx", 0))
         dy = int(params.get("dy", 0))
         x = params.get("x")
         y = params.get("y")
+        expected_bv = params.get("expected_bounds_version")
 
         if x is not None or y is not None:
             if x is None or y is None:
                 return {"ok": False, "err": "INVALID_PARAMS", "msg": "Both x and y must be provided together."}
             ix, iy = int(x), int(y)
-            self.safety.check_coords(ix, iy)
+            self.safety.check_coords(ix, iy, expected_bounds_version=expected_bv)
         else:
             ix, iy = self.cursor_x, self.cursor_y
 
@@ -632,11 +1023,11 @@ class FloatingUIDaemon:
         if ix != self.cursor_x or iy != self.cursor_y:
             self._smooth_move_to(ix, iy, min(120, self.config.input.move_duration_ms))
 
-        self.uinput.scroll(dx=dx, dy=dy)
+        backend.scroll(dx=dx, dy=dy)
         return {"ok": True, "pos": [self.cursor_x, self.cursor_y]}
 
     def _rpc_type_text(self, params: dict[str, Any]) -> dict[str, Any]:
-        assert self.uinput is not None
+        backend = self._require_active_input()
         text = str(params["text"])
         interval_ms = int(params.get("interval_ms", self.config.input.type_interval_ms))
         submit = bool(params.get("submit", False))
@@ -648,7 +1039,7 @@ class FloatingUIDaemon:
             self.overlay.set_cursor_state("typing")
             self._pump_gtk_events()
         try:
-            self.uinput.type_text(text=text, interval_ms=interval_ms, submit=submit)
+            backend.type_text(text=text, interval_ms=interval_ms, submit=submit)
         finally:
             if self.overlay is not None:
                 self.overlay.set_cursor_state("idle")
@@ -657,7 +1048,7 @@ class FloatingUIDaemon:
         return {"ok": True, "len": len(text)}
 
     def _rpc_press_key(self, params: dict[str, Any]) -> dict[str, Any]:
-        assert self.uinput is not None
+        backend = self._require_active_input()
         keys = params["keys"]
         hold_ms = int(params.get("hold_ms", self.config.input.key_hold_ms))
 
@@ -668,7 +1059,7 @@ class FloatingUIDaemon:
             self.overlay.set_cursor_state("typing")
             self._pump_gtk_events()
         try:
-            self.uinput.press_key(keys=keys, hold_ms=hold_ms)
+            backend.press_key(keys=keys, hold_ms=hold_ms)
         finally:
             if self.overlay is not None:
                 self.overlay.set_cursor_state("idle")
@@ -746,10 +1137,9 @@ class FloatingUIDaemon:
         action = str(params.get("action", "status")).lower()
         if action == "stop":
             status = self.safety.trigger_emergency_stop("ipc", write_stop_file=True)
-            if self.uinput is not None:
-                self.uinput.release_all()
+            self._release_all_inputs()
             if self.overlay is not None:
-                self.overlay.set_emergency_banner(True)
+                self.overlay.set_emergency_banner(True, reason="ipc")
                 self._last_banner_stopped = True
                 self._pump_gtk_events()
             return {"ok": True, **status}

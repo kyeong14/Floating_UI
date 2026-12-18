@@ -74,11 +74,11 @@ floating-ui-daemon
 ```
 > `ipc.auto_start_daemon: true`(기본값) 설정 시 MCP 서버가 시작되면 백그라운드에서 데몬이 논블로킹으로 자동 기동됩니다.
 
-### 제공 MCP 도구 (11개)
+### 제공 MCP 도구 (12개)
 | 도구 | 설명 |
 |---|---|
-| `get_screen_info` | 모니터 논리 해상도, 커서 좌표, 캡처·안전장치·`ESC×2` 백엔드 상태 조회 |
-| `capture_screen` | 전체 화면 또는 ROI 캡처 (WebP/JPEG, `include_overlay`, `skip_if_unchanged`, `show_grid`) |
+| `get_screen_info` | 모니터 논리 해상도, 공유 모드(`share_mode`/`coord_space`/`bounds_version`), 커서 좌표, 캡처·안전장치·`ESC×2` 상태 조회 |
+| `capture_screen` | 전체 화면·창 또는 ROI 캡처 (WebP/JPEG, `include_overlay`, `skip_if_unchanged`, `show_grid`) |
 | `move_cursor` | AI+시스템 커서 부드러운 이동 및 상태(`idle`, `observing`, `clicking`, `typing`) 전환 |
 | `click` | 단일/더블(`count=2`)/우·중클릭 + 클릭 리플 표시 |
 | `drag` | 드래그 앤 드롭 |
@@ -87,7 +87,20 @@ floating-ui-daemon
 | `press_key` | 단일 키 및 단축키 조합 입력 (`Control_L`, `Return` 등 X11 키심볼 지원) |
 | `annotate` | 최상위 투명 오버레이 제어 (`text`, `highlight`, `point`, `spotlight`, `clear`) |
 | `run_actions` | 여러 UI 액션(`click`/`type_text`/`press_key`/`annotate`/`wait` 등)을 1회 호출로 연속 실행 + 선택적 `capture_after` 자동 캡처 |
+| `set_share_scope` | 화면 공유 스코프 전환: `monitor`(전체 화면), `window`(GNOME 창 선택 UI로 OS 격리 창 공유), `region`(허용 영역 크롭+화이트리스트) |
 | `emergency_stop` | 긴급 중단 상태 조회(`status`), 즉시 중단(`stop`), 재개(`resume`) |
+
+### 화면 공유 스코프 제한 (`window` / `region` / `monitor`)
+민감한 다른 창을 숨기고 특정 창이나 영역만 AI에게 공유할 수 있습니다.
+- **창 단위 공유 (`window`)**: `RemoteDesktop v2 + ScreenCast v5 (WINDOW)` 결합 세션을 사용해 **OS 컴포지터 레벨에서 선택한 1개 창만 격리 캡처·조작**합니다. 창을 이동·리사이즈해도 창-로컬 좌표가 자동 추적됩니다.
+- **영역 단위 공유 (`region`)**: 기존 풀 오버레이(플로팅 AI 커서·하이라이트·화살표)를 100% 유지하면서 지정 영역 외곽에 점선 프레임(`🔒 공유 영역`)을 표시하고, 캡처 크롭 및 클릭 허용 범위를 해당 영역으로만 제한합니다.
+- **CLI 제어 (`floating-ui-scope`)**:
+  ```bash
+  floating-ui-scope --window --reselect       # GNOME 창 선택 UI 열어 특정 창만 공유
+  floating-ui-scope --region 100,100,800,600  # 지정 영역(X,Y,W,H)으로 공유·입력 제한
+  floating-ui-scope --monitor                 # 전체 화면 공유 모드로 복귀
+  floating-ui-scope --status                  # 현재 공유 스코프·좌표계·세션 상태 확인
+  ```
 
 ### 긴급 중단 (Kill Switch — `ESC×2`)
 - **발동**: 키보드 **`ESC` 키를 450ms 이내에 2회 연속 입력**하면 모든 AI 입력이 즉시 차단되고 눌린 키/버튼이 해제되며 화면 상단에 적색 배너(`⛔ AI 입력 중단됨 (ESC×2 긴급중단)`)가 표시됩니다.
@@ -182,20 +195,33 @@ floating-ui-daemon
 ```
 > With `ipc.auto_start_daemon: true` (default), launching the MCP server automatically starts the daemon in the background without blocking MCP `initialize`.
 
-### MCP Tools (11)
+### MCP Tools (12)
 | Tool | Description |
 |---|---|
-| `get_screen_info` | Query logical screen dimensions, cursor position, capture/safety/Double-ESC status |
-| `capture_screen` | Capture full screen or ROI (WebP/JPEG, `include_overlay`, `skip_if_unchanged`, `show_grid`) |
+| `get_screen_info` | Query screen dimensions, share scope (`share_mode`/`coord_space`/`bounds_version`), cursor position, capture/safety/Double-ESC status |
+| `capture_screen` | Capture full screen, isolated window, or ROI (WebP/JPEG, `include_overlay`, `skip_if_unchanged`, `show_grid`) |
 | `move_cursor` | Smoothly move AI + system cursor and set state (`idle`, `observing`, `clicking`, `typing`) |
 | `click` | Single/double (`count=2`)/right/middle click with click-ripple feedback |
-| `drag` | Drag and drop between logical coordinates |
+| `drag` | Drag and drop between logical/local coordinates |
 | `scroll` | Vertical/horizontal scrolling |
 | `type_text` | ASCII (`uinput`) and Unicode/CJK (`xclip` backup-restore / IBus) text input |
 | `press_key` | Single key or shortcut combo (supports X11 keysyms like `Control_L`, `Return`) |
 | `annotate` | Control top-level transparent overlay (`text`, `highlight`, `point`, `spotlight`, `clear`) |
 | `run_actions` | Execute multiple UI actions (`click`/`type_text`/`press_key`/`annotate`/`wait`, etc.) in one round-trip with optional `capture_after` |
+| `set_share_scope` | Switch share scope: `monitor` (full screen), `window` (OS-isolated window via GNOME picker), or `region` (cropped allowed region + input whitelist) |
 | `emergency_stop` | Check status (`status`), activate kill switch (`stop`), or resume (`resume`) |
+
+### Share Scope Isolation (`window` / `region` / `monitor`)
+Restrict what the AI can see and click to a single window or a bounded region:
+- **Window Mode (`window`)**: Uses a combined `RemoteDesktop v2 + ScreenCast v5 (WINDOW)` portal session so only the selected window's framebuffer is exposed and window-local input automatically tracks window moves/resizes.
+- **Region Mode (`region`)**: Preserves the full floating AI cursor and transparent annotations while drawing a subtle dashed boundary (`🔒 공유 영역`), cropping captures, and rejecting out-of-region clicks (`OUT_OF_ALLOWED_REGION`).
+- **CLI Control (`floating-ui-scope`)**:
+  ```bash
+  floating-ui-scope --window --reselect       # Open GNOME window picker to share one window
+  floating-ui-scope --region 100,100,800,600  # Restrict capture & input to X,Y,W,H
+  floating-ui-scope --monitor                 # Return to full-monitor mode
+  floating-ui-scope --status                  # Inspect current share scope and session state
+  ```
 
 ### Emergency Stop (Kill Switch — `ESC×2`)
 - **Trigger**: Press **`ESC` twice within 450ms** to immediately block all AI input, release any held keys/buttons, and show a red top banner (`⛔ AI 입력 중단됨 (ESC×2 긴급중단)`).

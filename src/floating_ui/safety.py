@@ -89,9 +89,79 @@ class SafetyGuard:
         self._forbidden_combos: list[frozenset[str]] = [
             normalize_key_combo(combo) for combo in config.forbidden_shortcuts
         ]
+        self.coord_space: str = "screen_logical"
+        self.bounds_version: int = 1
+        self.window_bounds: tuple[int, int] | None = None
+        self.allowed_region: dict[str, int] | None = None
 
     def update_screen_bounds(self, screen_bounds: Any) -> None:
         self.screen_bounds = screen_bounds
+
+    def set_share_mode(
+        self,
+        mode: str,
+        allowed_region: dict[str, int] | None = None,
+        window_size: tuple[int, int] | None = None,
+    ) -> int:
+        if mode == "window":
+            self.coord_space = "window_local"
+            self.allowed_region = None
+            self.window_bounds = window_size
+        elif mode == "region":
+            if allowed_region is None:
+                raise SafetyError("INVALID_REGION", "allowed_region is required for region mode.")
+            self.set_allowed_region(allowed_region)
+            self.coord_space = "region_local"
+            self.window_bounds = None
+            return self.bounds_version
+        else:
+            self.coord_space = "screen_logical"
+            self.allowed_region = None
+            self.window_bounds = None
+        self.bounds_version += 1
+        return self.bounds_version
+
+    def update_window_bounds(self, width: int, height: int) -> int:
+        w, h = int(width), int(height)
+        if w <= 0 or h <= 0:
+            return self.bounds_version
+        new_size = (w, h)
+        if self.window_bounds != new_size:
+            self.window_bounds = new_size
+            self.bounds_version += 1
+        return self.bounds_version
+
+    def set_allowed_region(self, region: dict[str, int] | None) -> int:
+        if region is None:
+            self.allowed_region = None
+            if self.coord_space == "region_local":
+                self.coord_space = "screen_logical"
+            self.bounds_version += 1
+            return self.bounds_version
+
+        x = int(region["x"])
+        y = int(region["y"])
+        w = int(region["width"])
+        h = int(region["height"])
+        if w <= 0 or h <= 0:
+            raise SafetyError("INVALID_REGION", f"allowed_region dimensions must be positive: {w}x{h}.")
+        min_x, min_y, sw, sh = self._bounds_tuple()
+        if x < min_x or y < min_y or x + w > min_x + sw or y + h > min_y + sh:
+            raise SafetyError(
+                "OUT_OF_BOUNDS",
+                f"allowed_region ({x}, {y}, {w}, {h}) exceeds screen bounds ({min_x}, {min_y}, {sw}, {sh}).",
+            )
+        self.allowed_region = {"x": x, "y": y, "width": w, "height": h}
+        self.coord_space = "region_local"
+        self.bounds_version += 1
+        return self.bounds_version
+
+    def check_bounds_version(self, expected_bounds_version: int | None) -> None:
+        if expected_bounds_version is not None and int(expected_bounds_version) != self.bounds_version:
+            raise SafetyError(
+                "WINDOW_RESIZED",
+                f"Expected bounds_version={expected_bounds_version}, current={self.bounds_version}. Re-capture before acting.",
+            )
 
     def _bounds_tuple(self) -> tuple[int, int, int, int]:
         if self.screen_bounds is None:
@@ -151,6 +221,10 @@ class SafetyGuard:
             "max_consecutive_actions": self.config.max_consecutive_actions,
             "double_esc_enabled": self.config.double_esc_enabled,
             "double_esc_window_ms": self.config.double_esc_window_ms,
+            "coord_space": self.coord_space,
+            "bounds_version": self.bounds_version,
+            "allowed_region": self.allowed_region,
+            "window_size": list(self.window_bounds) if self.window_bounds else None,
         }
 
     def check_not_stopped(self) -> None:
@@ -160,7 +234,39 @@ class SafetyGuard:
                 f"Emergency stop is active ({self._stop_reason or 'stop_file'}). Resume before sending input.",
             )
 
-    def check_coords(self, x: int, y: int) -> None:
+    def check_coords(self, x: int, y: int, expected_bounds_version: int | None = None) -> None:
+        self.check_bounds_version(expected_bounds_version)
+
+        if self.coord_space == "window_local":
+            if not self.window_bounds or self.window_bounds[0] <= 0 or self.window_bounds[1] <= 0:
+                raise SafetyError("WINDOW_UNAVAILABLE", "Shared window bounds are not ready.")
+            w, h = self.window_bounds
+            if x < 0 or x >= w or y < 0 or y >= h:
+                raise SafetyError(
+                    "OUT_OF_BOUNDS",
+                    f"Window-local coordinates ({x}, {y}) out of window bounds [0..{w - 1}, 0..{h - 1}].",
+                )
+            return
+
+        if self.coord_space == "region_local" and self.allowed_region is not None:
+            rx = self.allowed_region["x"]
+            ry = self.allowed_region["y"]
+            rw = self.allowed_region["width"]
+            rh = self.allowed_region["height"]
+            if x < 0 or x >= rw or y < 0 or y >= rh:
+                raise SafetyError(
+                    "OUT_OF_ALLOWED_REGION",
+                    f"Region-local coordinates ({x}, {y}) outside allowed_region [0..{rw - 1}, 0..{rh - 1}].",
+                )
+            gx, gy = rx + x, ry + y
+            for reg in self.config.blocked_regions:
+                if reg.x <= gx < reg.x + reg.width and reg.y <= gy < reg.y + reg.height:
+                    raise SafetyError(
+                        "BLOCKED_REGION",
+                        f"Coordinates ({gx}, {gy}) fall inside blocked region '{reg.label}'.",
+                    )
+            return
+
         min_x, min_y, width, height = self._bounds_tuple()
         max_x = min_x + width - 1
         max_y = min_y + height - 1
@@ -183,6 +289,25 @@ class SafetyGuard:
         h = int(region["height"])
         if w <= 0 or h <= 0:
             raise SafetyError("INVALID_REGION", f"Region dimensions must be positive: {w}x{h}.")
+        if self.coord_space == "window_local":
+            if not self.window_bounds or self.window_bounds[0] <= 0 or self.window_bounds[1] <= 0:
+                raise SafetyError("WINDOW_UNAVAILABLE", "Shared window bounds are not ready.")
+            ww, wh = self.window_bounds
+            if x < 0 or y < 0 or x + w > ww or y + h > wh:
+                raise SafetyError(
+                    "OUT_OF_BOUNDS",
+                    f"Region ({x}, {y}, {w}, {h}) exceeds window bounds (0, 0, {ww}, {wh}).",
+                )
+            return
+        if self.coord_space == "region_local" and self.allowed_region is not None:
+            rw = self.allowed_region["width"]
+            rh = self.allowed_region["height"]
+            if x < 0 or y < 0 or x + w > rw or y + h > rh:
+                raise SafetyError(
+                    "OUT_OF_ALLOWED_REGION",
+                    f"Region ({x}, {y}, {w}, {h}) exceeds allowed_region (0, 0, {rw}, {rh}).",
+                )
+            return
         min_x, min_y, width, height = self._bounds_tuple()
         if x < min_x or y < min_y or x + w > min_x + width or y + h > min_y + height:
             raise SafetyError(

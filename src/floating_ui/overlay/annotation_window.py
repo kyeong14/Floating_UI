@@ -85,7 +85,51 @@ label.emergency-banner {
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.65);
     text-shadow: 0 1px 3px rgba(0, 0, 0, 0.90);
 }
+
+label.window-status-pill {
+    background-color: rgba(15, 23, 42, 0.82);
+    color: #F8FAFC;
+    border: 1.5px solid rgba(56, 189, 248, 0.88);
+    border-radius: 14px;
+    padding: 4px 14px;
+    font-family: "Noto Sans CJK KR", "Noto Sans", sans-serif;
+    font-size: 12px;
+    font-weight: 700;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.80);
+}
+
+label.window-status-pill.state-observing {
+    border-color: rgba(129, 140, 248, 0.95);
+}
+
+label.window-status-pill.state-clicking {
+    border-color: rgba(250, 204, 21, 0.95);
+}
+
+label.window-status-pill.state-typing {
+    border-color: rgba(52, 211, 153, 0.95);
+}
+
+label.region-tag-pill {
+    background-color: rgba(15, 23, 42, 0.82);
+    color: #BAE6FD;
+    border: 1px solid rgba(56, 189, 248, 0.72);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-family: "Noto Sans CJK KR", "Noto Sans", sans-serif;
+    font-size: 11px;
+    font-weight: 700;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+}
 """
+
+_WINDOW_STATE_LABELS: dict[str, str] = {
+    "idle": "대기 중",
+    "observing": "분석 중",
+    "clicking": "클릭 중",
+    "typing": "입력 중",
+}
 
 _STYLE_COLORS: dict[str, tuple[float, float, float]] = {
     "info": (0.220, 0.741, 0.973),     # #38BDF8
@@ -170,6 +214,14 @@ class AnnotationWindow(Gtk.Window):
         self._visible_requested: bool = True
         self._is_shown: bool = False
 
+        # Share scope state ("monitor" | "window" | "region")
+        self._share_mode: str = "monitor"
+        self._allowed_region: Optional[tuple[int, int, int, int]] = None
+        self._show_region_border: bool = True
+        self._window_title: Optional[str] = None
+        self._window_status_state: str = "idle"
+        self._window_status_label: Optional[str] = None
+
         # Configure window flags & transparency
         configure_transparent_window(self)
         self.set_default_size(self._width, self._height)
@@ -202,6 +254,18 @@ class AnnotationWindow(Gtk.Window):
         self._emergency_label.get_style_context().add_class("emergency-banner")
         self._emergency_label.set_no_show_all(True)
         self._text_fixed.put(self._emergency_label, max(20, self._width // 2 - 170), 20)
+
+        # Window-mode top-center compact status pill (hidden by default)
+        self._window_pill = Gtk.Label(label="🔒 창 공유 · 대기 중 · ESC×2 중단")
+        self._window_pill.get_style_context().add_class("window-status-pill")
+        self._window_pill.set_no_show_all(True)
+        self._text_fixed.put(self._window_pill, max(20, self._width // 2 - 140), 10)
+
+        # Region-mode top-left tag pill (hidden by default)
+        self._region_tag = Gtk.Label(label="🔒 공유 영역")
+        self._region_tag.get_style_context().add_class("region-tag-pill")
+        self._region_tag.set_no_show_all(True)
+        self._text_fixed.put(self._region_tag, 12, 12)
 
         self.add(self._overlay)
 
@@ -329,7 +393,101 @@ class AnnotationWindow(Gtk.Window):
             self._emergency_label.show()
         else:
             self._emergency_label.hide()
+        self._sync_mode_chrome()
         self._sync_window_visibility()
+
+    def set_share_mode(
+        self,
+        mode: str,
+        *,
+        allowed_region: Optional[tuple[int, int, int, int]] = None,
+        window_title: Optional[str] = None,
+        show_region_border: bool = True,
+    ) -> None:
+        """Configure share scope visual mode (`monitor` | `window` | `region`)."""
+        self._share_mode = mode
+        self._allowed_region = allowed_region if mode == "region" else None
+        self._show_region_border = bool(show_region_border)
+        self._window_title = window_title.strip() if window_title else None
+
+        # Clear any cursor trails on mode change
+        self._trail_points.clear()
+        if self._trail_timer_id is not None:
+            GLib.source_remove(self._trail_timer_id)
+            self._trail_timer_id = None
+
+        self._sync_mode_chrome()
+        self._rebuild_and_sync()
+
+    def set_window_status(
+        self, state: str, label: Optional[str] = None
+    ) -> None:
+        """Update the compact status pill shown in `window` share mode."""
+        normalized = (state or "idle").lower().strip()
+        if normalized not in _WINDOW_STATE_LABELS:
+            normalized = "idle"
+        self._window_status_state = normalized
+        self._window_status_label = label.strip() if label else None
+        if self._share_mode == "window":
+            self._sync_mode_chrome()
+
+    def _sync_mode_chrome(self) -> None:
+        """Update visibility and layout of window status pill and region tag."""
+        # 1. Window-mode top-center compact status pill (yields to emergency banner)
+        if self._share_mode == "window" and not self._emergency_active:
+            state_txt = _WINDOW_STATE_LABELS.get(
+                self._window_status_state, "대기 중"
+            )
+            if self._window_status_label:
+                state_txt = f"{state_txt} ({self._window_status_label[:18]})"
+            if self._window_title:
+                title = (
+                    self._window_title[:20] + "…"
+                    if len(self._window_title) > 21
+                    else self._window_title
+                )
+                pill_text = f"🔒 창 공유 [{title}] · {state_txt} · ESC×2 중단"
+            else:
+                pill_text = f"🔒 창 공유 · {state_txt} · ESC×2 중단"
+
+            style_ctx = self._window_pill.get_style_context()
+            for cls in ("state-observing", "state-clicking", "state-typing"):
+                style_ctx.remove_class(cls)
+            if self._window_status_state != "idle":
+                style_ctx.add_class(f"state-{self._window_status_state}")
+
+            self._window_pill.set_text(pill_text)
+            self._window_pill.set_size_request(-1, -1)
+            _, nat_w = self._window_pill.get_preferred_width()
+            target_w = max(nat_w, 220)
+            self._window_pill.set_size_request(target_w, -1)
+            px = max(12, (self._width - target_w) // 2)
+            self._text_fixed.move(self._window_pill, px, 10)
+            self._window_pill.show()
+        else:
+            self._window_pill.hide()
+
+        # 2. Region-mode mini tag
+        if (
+            self._share_mode == "region"
+            and self._allowed_region is not None
+            and self._show_region_border
+        ):
+            rx, ry, _rw, _rh = self._allowed_region
+            lx, ly = self._local_xy(rx, ry)
+            self._region_tag.set_size_request(-1, -1)
+            _, tag_w = self._region_tag.get_preferred_width()
+            _, tag_h = self._region_tag.get_preferred_height()
+            tag_w = max(tag_w, 84)
+            tag_h = max(tag_h, 22)
+            self._region_tag.set_size_request(tag_w, -1)
+            tx = int(max(6, min(self._width - tag_w - 6, lx + 4)))
+            ty = int(ly - tag_h - 4) if ly >= tag_h + 8 else int(ly + 6)
+            ty = max(4, min(self._height - tag_h - 4, ty))
+            self._text_fixed.move(self._region_tag, tx, ty)
+            self._region_tag.show()
+        else:
+            self._region_tag.hide()
 
     def set_visible_overlay(self, visible: bool) -> None:
         """Temporarily hide or restore the annotation window (e.g. for capture)."""
@@ -373,7 +531,15 @@ class AnnotationWindow(Gtk.Window):
 
     def _has_visible_content(self) -> bool:
         return bool(
-            self._annotations or self._trail_points or self._emergency_active
+            self._annotations
+            or self._trail_points
+            or self._emergency_active
+            or self._share_mode == "window"
+            or (
+                self._share_mode == "region"
+                and self._allowed_region is not None
+                and self._show_region_border
+            )
         )
 
     def _sync_window_visibility(self) -> None:
@@ -384,6 +550,7 @@ class AnnotationWindow(Gtk.Window):
                 self.show_all()
                 if not self._emergency_active:
                     self._emergency_label.hide()
+                self._sync_mode_chrome()
                 self._is_shown = True
             apply_click_through(self)
         else:
@@ -408,6 +575,12 @@ class AnnotationWindow(Gtk.Window):
         return (float(x - self._screen_x), float(y - self._screen_y))
 
     def _render_vectors(self) -> None:
+        # In window mode, global coordinates of the window are unavailable,
+        # so do not draw screen-space vectors (text falls back to top toasts).
+        if self._share_mode == "window":
+            self._vector_image.clear()
+            return
+
         surface = cairo.ImageSurface(
             cairo.FORMAT_ARGB32, self._width, self._height
         )
@@ -415,6 +588,32 @@ class AnnotationWindow(Gtk.Window):
         ctx.set_operator(cairo.OPERATOR_CLEAR)
         ctx.paint()
         ctx.set_operator(cairo.OPERATOR_OVER)
+
+        # Region mode: draw subtle dashed cyan border at bottom of vector layer
+        # and clip all annotations strictly inside the allowed region.
+        region_clip = False
+        if self._share_mode == "region" and self._allowed_region is not None:
+            rx, ry, rw, rh = self._allowed_region
+            rlx, rly = self._local_xy(rx, ry)
+            if self._show_region_border:
+                # Subtle dark backing for visibility on light backgrounds
+                ctx.save()
+                ctx.set_dash([6.0, 4.0], 0.0)
+                ctx.rectangle(rlx + 0.75, rly + 0.75, max(1.0, rw - 1.5), max(1.0, rh - 1.5))
+                ctx.set_source_rgba(0.059, 0.090, 0.165, 0.45)
+                ctx.set_line_width(3.0)
+                ctx.stroke()
+                # Crisp dashed cyan frame
+                ctx.rectangle(rlx + 0.75, rly + 0.75, max(1.0, rw - 1.5), max(1.0, rh - 1.5))
+                ctx.set_source_rgba(0.220, 0.741, 0.973, 0.65)
+                ctx.set_line_width(1.5)
+                ctx.stroke()
+                ctx.restore()
+
+            ctx.save()
+            ctx.rectangle(rlx, rly, float(rw), float(rh))
+            ctx.clip()
+            region_clip = True
 
         # 1. Spotlight dim layers first (so other shapes render above dim)
         for item in self._annotations.values():
@@ -444,6 +643,9 @@ class AnnotationWindow(Gtk.Window):
                 self._draw_highlight(ctx, item)
             elif item.op == "point":
                 self._draw_pointer(ctx, item)
+
+        if region_clip:
+            ctx.restore()
 
         pixbuf = cairo_surface_to_pixbuf(surface)
         self._vector_image.set_from_pixbuf(pixbuf)
@@ -613,6 +815,11 @@ class AnnotationWindow(Gtk.Window):
         ctx.stroke()
 
     def _sync_text_labels(self) -> None:
+        # In window mode, render up to 3 most recent annotations as top-center toasts
+        if self._share_mode == "window":
+            self._sync_window_toast_labels()
+            return
+
         # Remove stale label widgets
         for existing_id in list(self._label_widgets.keys()):
             item = self._annotations.get(existing_id)
@@ -621,8 +828,26 @@ class AnnotationWindow(Gtk.Window):
                 self._text_fixed.remove(lbl)
                 lbl.destroy()
 
-        # Create/update labels for items with text
+        # Compute clamping bounds (allowed_region in region mode, else full screen)
         margin = 12
+        if self._share_mode == "region" and self._allowed_region is not None:
+            rx, ry, rw, rh = self._allowed_region
+            rlx, rly = self._local_xy(rx, ry)
+            bound_min_x = rlx + margin
+            bound_min_y = rly + margin
+            bound_max_x = rlx + rw - margin
+            bound_max_y = rly + rh - margin
+            avail_w = max(160, int(rw - margin * 2))
+        else:
+            bound_min_x = float(margin)
+            bound_min_y = float(margin)
+            bound_max_x = float(self._width - margin)
+            bound_max_y = float(self._height - margin)
+            avail_w = max(200, self._width - margin * 2)
+
+        max_callout_px = min(440, avail_w)
+
+        # Create/update labels for items with text
         for item_id, item in self._annotations.items():
             if not item.text:
                 continue
@@ -646,7 +871,6 @@ class AnnotationWindow(Gtk.Window):
             # Gtk.Fixed allocates minimum width (1 char) to wrapped Gtk.Labels
             # unless an explicit width request is set. Measure unwrapped width
             # first, then cap at max_callout_px and enable wrapping only if needed.
-            max_callout_px = min(440, max(200, self._width - margin * 2))
             lbl.set_size_request(-1, -1)
             lbl.set_line_wrap(False)
             _, unwrapped_w = lbl.get_preferred_width()
@@ -668,7 +892,7 @@ class AnnotationWindow(Gtk.Window):
                 # Place label just above the highlighted box (or below if near top)
                 px = lx
                 py = ly - lh - 8
-                if py < margin:
+                if py < bound_min_y:
                     py = ly + item.height + 8
             elif item.op == "point":
                 sx, sy = self._compute_arrow_origin(lx, ly, item.direction)
@@ -688,7 +912,60 @@ class AnnotationWindow(Gtk.Window):
                     px -= lw
                     py -= lh
 
-            # Clamp strictly inside monitor bounds so callout is never clipped
-            clamped_x = int(max(margin, min(self._width - lw - margin, px)))
-            clamped_y = int(max(margin, min(self._height - lh - margin, py)))
+            # Clamp strictly inside active bounds (monitor or allowed_region)
+            max_x = max(bound_min_x, bound_max_x - lw)
+            max_y = max(bound_min_y, bound_max_y - lh)
+            clamped_x = int(max(bound_min_x, min(max_x, px)))
+            clamped_y = int(max(bound_min_y, min(max_y, py)))
             self._text_fixed.move(lbl, clamped_x, clamped_y)
+
+    def _sync_window_toast_labels(self) -> None:
+        """Render up to 3 most recent annotations as stacked top-center toasts."""
+        ordered = sorted(
+            self._annotations.values(), key=lambda it: it.created_at
+        )[-3:]
+        visible_ids = {it.id for it in ordered}
+
+        for existing_id in list(self._label_widgets.keys()):
+            if existing_id not in visible_ids:
+                lbl = self._label_widgets.pop(existing_id)
+                self._text_fixed.remove(lbl)
+                lbl.destroy()
+
+        max_toast_px = min(460, max(220, self._width - 40))
+        cur_y = 74 if self._emergency_active else 48
+
+        for item in ordered:
+            display_text = item.text or f"[{item.op}]"
+            lbl = self._label_widgets.get(item.id)
+            if lbl is None:
+                lbl = Gtk.Label()
+                lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                lbl.set_xalign(0.0)
+                lbl.get_style_context().add_class("annotation-callout")
+                self._text_fixed.put(lbl, 16, cur_y)
+                self._label_widgets[item.id] = lbl
+
+            style_ctx = lbl.get_style_context()
+            for cls in ("style-info", "style-success", "style-warning", "style-error"):
+                style_ctx.remove_class(cls)
+            style_ctx.add_class(f"style-{item.style}")
+            lbl.set_text(display_text)
+            lbl.show()
+
+            lbl.set_size_request(-1, -1)
+            lbl.set_line_wrap(False)
+            _, unwrapped_w = lbl.get_preferred_width()
+            if unwrapped_w <= max_toast_px:
+                target_w = max(unwrapped_w, 80)
+                lbl.set_size_request(target_w, -1)
+                _, nat_h = lbl.get_preferred_height()
+            else:
+                target_w = max_toast_px
+                lbl.set_line_wrap(True)
+                lbl.set_size_request(target_w, -1)
+                _, nat_h = lbl.get_preferred_height_for_width(target_w)
+
+            tx = max(16, (self._width - target_w) // 2)
+            self._text_fixed.move(lbl, tx, cur_y)
+            cur_y += max(nat_h, 30) + 8
