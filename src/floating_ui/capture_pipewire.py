@@ -44,6 +44,8 @@ class ScreenCaptureManager:
         reconnect_delay_sec: float = 1.0,
         max_reconnect_attempts: int = 5,
         portal_timeout_sec: float = 15.0,
+        webp_method: int = 1,
+        resize_filter: str = "bilinear",
     ) -> None:
         self._token_path = Path(restore_token_path).expanduser()
         self._default_max_width = int(default_max_width)
@@ -55,6 +57,8 @@ class ScreenCaptureManager:
         self._reconnect_delay_sec = max(0.2, float(reconnect_delay_sec))
         self._max_reconnect_attempts = max(1, int(max_reconnect_attempts))
         self._portal_timeout_sec = max(2.0, float(portal_timeout_sec))
+        self._webp_method = max(0, min(6, int(webp_method)))
+        self._resize_filter = self._resolve_resampling(resize_filter)
 
         self._lock = threading.RLock()
         self._frame_cond = threading.Condition(self._lock)
@@ -63,6 +67,7 @@ class ScreenCaptureManager:
         self._status = "idle"
         self._last_error: str | None = None
 
+        self._latest_sample: Any = None
         self._latest_rgb: bytes | None = None
         self._latest_size: tuple[int, int] = (0, 0)
         self._frame_seq: int = 0
@@ -426,6 +431,7 @@ class ScreenCaptureManager:
             if self._stopping or expected_generation != self._session_generation:
                 return
             self._ready = False
+            self._latest_sample = None
             self._latest_rgb = None
             self._diff_cache.clear()
             self._last_error = reason
@@ -503,39 +509,64 @@ class ScreenCaptureManager:
             with self._lock:
                 self._reconnecting = False
 
+    @staticmethod
+    def _resolve_resampling(name: str) -> Any:
+        key = str(name or "bilinear").strip().lower()
+        mapping = {
+            "nearest": Image.Resampling.NEAREST,
+            "bilinear": Image.Resampling.BILINEAR,
+            "bicubic": Image.Resampling.BICUBIC,
+            "lanczos": Image.Resampling.LANCZOS,
+        }
+        return mapping.get(key, Image.Resampling.BILINEAR)
+
     def _on_new_sample(self, sink: Any) -> Any:
+        """Zero-copy 샘플 참조 갱신 (실제 RGB 버퍼 매핑은 capture() 호출 시 온디맨드 수행)."""
         from gi.repository import Gst  # type: ignore[import-untyped]
 
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
 
-        buf = sample.get_buffer()
         caps = sample.get_caps()
-        if buf is None or caps is None or caps.get_size() == 0:
+        if caps is None or caps.get_size() == 0:
             return Gst.FlowReturn.OK
 
         struct_caps = caps.get_structure(0)
         width = int(struct_caps.get_value("width"))
         height = int(struct_caps.get_value("height"))
 
+        with self._frame_cond:
+            self._latest_sample = sample
+            self._latest_rgb = None
+            self._latest_size = (width, height)
+            self._frame_seq += 1
+            self._latest_ts = time.monotonic()
+            self._frame_cond.notify_all()
+        return Gst.FlowReturn.OK
+
+    @staticmethod
+    def _extract_rgb_from_sample(sample: Any) -> tuple[bytes, int, int] | None:
+        from gi.repository import Gst  # type: ignore[import-untyped]
+
+        buf = sample.get_buffer()
+        caps = sample.get_caps()
+        if buf is None or caps is None or caps.get_size() == 0:
+            return None
+        struct_caps = caps.get_structure(0)
+        width = int(struct_caps.get_value("width"))
+        height = int(struct_caps.get_value("height"))
         ok, map_info = buf.map(Gst.MapFlags.READ)
         if not ok:
-            return Gst.FlowReturn.OK
+            return None
         try:
             raw = bytes(map_info.data)
         finally:
             buf.unmap(map_info)
-
         expected = width * height * 3
-        if len(raw) >= expected:
-            with self._frame_cond:
-                self._latest_rgb = raw[:expected]
-                self._latest_size = (width, height)
-                self._frame_seq += 1
-                self._latest_ts = time.monotonic()
-                self._frame_cond.notify_all()
-        return Gst.FlowReturn.OK
+        if len(raw) < expected:
+            return None
+        return raw[:expected], width, height
 
     def start(
         self,
@@ -656,6 +687,7 @@ class ScreenCaptureManager:
             self._session_handle = None
             self._session_closed_sub_id = None
             self._ready = False
+            self._latest_sample = None
             self._latest_rgb = None
             self._diff_cache.clear()
             if reset_status and self._status != "error":
@@ -788,7 +820,7 @@ class ScreenCaptureManager:
         req_fmt = fmt.lower()
         if req_fmt == "webp":
             try:
-                img.save(buf, format="WEBP", quality=quality, method=4)
+                img.save(buf, format="WEBP", quality=quality, method=self._webp_method)
                 return buf.getvalue(), "image/webp"
             except Exception:
                 buf = io.BytesIO()
@@ -831,11 +863,11 @@ class ScreenCaptureManager:
             # ROI 크롭은 기본 다운스케일 생략 (명시적 max_width 지정 시에만 축소)
             if max_width is not None and eff_max_width > 0 and work.width > eff_max_width:
                 new_h = max(1, round(work.height * (eff_max_width / work.width)))
-                work = work.resize((eff_max_width, new_h), Image.Resampling.LANCZOS)
+                work = work.resize((eff_max_width, new_h), self._resize_filter)
         else:
             if eff_max_width > 0 and work.width > eff_max_width:
                 new_h = max(1, round(work.height * (eff_max_width / work.width)))
-                work = work.resize((eff_max_width, new_h), Image.Resampling.LANCZOS)
+                work = work.resize((eff_max_width, new_h), self._resize_filter)
 
         if show_grid:
             work = self._draw_coord_grid(work)
@@ -916,16 +948,29 @@ class ScreenCaptureManager:
     ) -> dict[str, Any]:
         """PipeWire 상주 스트림의 최신 프레임에서 스크린샷을 추출합니다."""
         with self._lock:
-            if not self._ready or self._latest_rgb is None:
+            if not self._ready or (self._latest_sample is None and self._latest_rgb is None):
                 return {
                     "ok": False,
                     "err": "CAPTURE_NOT_READY",
                     "status": self._status,
                     "error": self._last_error or "ScreenCast 스트림이 준비되지 않았습니다.",
                 }
+            sample = self._latest_sample
             rgb = self._latest_rgb
             width, height = self._latest_size
 
+        if rgb is None and sample is not None:
+            extracted = self._extract_rgb_from_sample(sample)
+            if extracted is None:
+                return {
+                    "ok": False,
+                    "err": "CAPTURE_NOT_READY",
+                    "status": self._status,
+                    "error": "PipeWire 샘플 버퍼 매핑에 실패했습니다.",
+                }
+            rgb, width, height = extracted
+
+        assert rgb is not None
         img = Image.frombytes("RGB", (width, height), rgb)
         return self.capture_from_image(
             img=img,

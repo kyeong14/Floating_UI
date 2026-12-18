@@ -206,6 +206,38 @@ def _build_tools() -> list[types.Tool]:
             },
         ),
         types.Tool(
+            name="run_actions",
+            description="Run multiple UI actions (click/type_text/press_key/move_cursor/drag/scroll/annotate/wait) in one call, with optional post-action capture.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 25,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": {
+                                    "type": "string",
+                                    "enum": ["move_cursor", "click", "drag", "scroll", "type_text", "press_key", "annotate", "wait"],
+                                },
+                            },
+                            "required": ["tool"],
+                            "additionalProperties": True,
+                        },
+                    },
+                    "capture_after": {
+                        "type": "object",
+                        "description": "Optional capture_screen params (plus optional delay_ms) to capture after batch completes.",
+                        "additionalProperties": True,
+                    },
+                },
+                "required": ["actions"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
             name="emergency_stop",
             description="Check status, activate, or resume the emergency input kill switch.",
             input_schema={
@@ -342,6 +374,19 @@ def create_server(config: SystemConfig, bridge: FloatingUIMCPBridge | None = Non
                 content=[types.TextContent(type="text", text=_compact_json(resp))],
                 is_error=True,
             )
+
+        if name == "run_actions" and isinstance(resp.get("capture"), dict):
+            cap = resp["capture"]
+            image_b64 = cap.get("image_b64")
+            mime_type = cap.get("mime_type", "image/webp")
+            meta_cap = {k: v for k, v in cap.items() if k != "image_b64"}
+            meta = {k: v for k, v in resp.items() if k != "capture"}
+            meta["capture"] = meta_cap
+            content_batch: list[types.TextContent | types.ImageContent] = []
+            if image_b64 and not cap.get("unchanged"):
+                content_batch.append(types.ImageContent(type="image", data=image_b64, mime_type=mime_type))
+            content_batch.append(types.TextContent(type="text", text=_compact_json(meta)))
+            return types.CallToolResult(content=content_batch, is_error=False)
 
         if name == "capture_screen":
             if resp.get("unchanged"):

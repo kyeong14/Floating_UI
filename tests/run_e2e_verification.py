@@ -14,8 +14,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path("/mnt/local_disk/Project/Floating_UI")
-ARTIFACT_DIR = Path("/home/rnd6/.gemini/antigravity/brain/3f9b9b86-1a89-4afa-9e0c-8cf9b00c459c")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ARTIFACT_DIR = Path(os.environ.get("FLOATING_UI_E2E_OUT", str(PROJECT_ROOT / "logs" / "e2e_artifacts")))
+ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = ARTIFACT_DIR / "scratch" / "e2e_target_state.json"
 RESULT_FILE = ARTIFACT_DIR / "scratch" / "e2e_results.json"
 

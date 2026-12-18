@@ -74,7 +74,7 @@ floating-ui-daemon
 ```
 > `ipc.auto_start_daemon: true`(기본값) 설정 시 MCP 서버가 시작되면 백그라운드에서 데몬이 논블로킹으로 자동 기동됩니다.
 
-### 제공 MCP 도구 (10개)
+### 제공 MCP 도구 (11개)
 | 도구 | 설명 |
 |---|---|
 | `get_screen_info` | 모니터 논리 해상도, 커서 좌표, 캡처·안전장치·`ESC×2` 백엔드 상태 조회 |
@@ -86,6 +86,7 @@ floating-ui-daemon
 | `type_text` | ASCII(`uinput`) 및 한글/유니코드(`xclip` 백업·복원 / IBus) 텍스트 입력 |
 | `press_key` | 단일 키 및 단축키 조합 입력 (`Control_L`, `Return` 등 X11 키심볼 지원) |
 | `annotate` | 최상위 투명 오버레이 제어 (`text`, `highlight`, `point`, `spotlight`, `clear`) |
+| `run_actions` | 여러 UI 액션(`click`/`type_text`/`press_key`/`annotate`/`wait` 등)을 1회 호출로 연속 실행 + 선택적 `capture_after` 자동 캡처 |
 | `emergency_stop` | 긴급 중단 상태 조회(`status`), 즉시 중단(`stop`), 재개(`resume`) |
 
 ### 긴급 중단 (Kill Switch — `ESC×2`)
@@ -172,7 +173,7 @@ floating-ui-daemon
 ```
 > With `ipc.auto_start_daemon: true` (default), launching the MCP server automatically starts the daemon in the background without blocking MCP `initialize`.
 
-### MCP Tools (10)
+### MCP Tools (11)
 | Tool | Description |
 |---|---|
 | `get_screen_info` | Query logical screen dimensions, cursor position, capture/safety/Double-ESC status |
@@ -184,6 +185,7 @@ floating-ui-daemon
 | `type_text` | ASCII (`uinput`) and Unicode/CJK (`xclip` backup-restore / IBus) text input |
 | `press_key` | Single key or shortcut combo (supports X11 keysyms like `Control_L`, `Return`) |
 | `annotate` | Control top-level transparent overlay (`text`, `highlight`, `point`, `spotlight`, `clear`) |
+| `run_actions` | Execute multiple UI actions (`click`/`type_text`/`press_key`/`annotate`/`wait`, etc.) in one round-trip with optional `capture_after` |
 | `emergency_stop` | Check status (`status`), activate kill switch (`stop`), or resume (`resume`) |
 
 ### Emergency Stop (Kill Switch — `ESC×2`)

@@ -117,3 +117,41 @@
 - `src/floating_ui/daemon.py`
 - `config/system_config.yaml`
 - `documentation/ai_tool_history.md`
+
+---
+
+## 2026-12-18 23:56 (KST) — 반응 속도 최적화, 버그·경고 수정, `run_actions` 배치 도구 추가 및 실환경 벤치마크
+
+### 1. 수행 활동 (Activity)
+- **캡처 파이프라인 최적화** (`src/floating_ui/capture_pipewire.py`, `src/floating_ui/daemon.py`):
+  - `_on_new_sample` Zero-Copy화: 매 프레임 6.2 MB 복사 제거, `Gst.Sample` 참조만 유지하고 `capture()` 호출 시 온디맨드 버퍼 매핑.
+  - `_rpc_capture_screen`에서 `prev_seq`를 `overlay.set_visibility(False)` **이전**에 캡처하도록 순서 교정(불필요한 숨김 대기 제거).
+  - 리사이즈 필터 `bilinear` 및 WebP `method=1` (`config/system_config.yaml` 관리) 적용.
+- **입력·IPC·배치 최적화** (`src/floating_ui/ipc.py`, `src/floating_ui/daemon.py`, `src/floating_ui/mcp_server.py`):
+  - `IPCClient` 영구 keep-alive UDS 소켓 재사용(+ 끊김 시 자동 재연결).
+  - `_smooth_move_to` 거리 비례 이동 시간 단축 및 기본 타이밍 파라미터 최적화(`move_duration_ms=70`, `click_cooldown_ms=20`, `type_interval_ms=5`, `key_hold_ms=20`).
+  - `run_actions` 배치 MCP 도구 추가(최대 25개 연속 액션 + 선택적 `capture_after`를 1회 MCP 턴으로 통합 실행, 총 11개 도구).
+- **경고·경로 정리** (`src/floating_ui/daemon.py`, `tests/run_e2e_verification.py`):
+  - `GLibUnix.signal_add` 우선 호출로 `PyGIDeprecationWarning` 0건 달성.
+  - `tests/run_e2e_verification.py` 하드코딩 로컬 경로 제거(상대 경로 및 `FLOATING_UI_E2E_OUT` 환경변수화).
+- **실환경 Before/After 벤치마크 (PASS)**:
+  - `ping`: `0.140 ms` → **`0.096 ms`** (`min 0.047 ms`)
+  - `capture_screen(전체, include_overlay=False)`: `114.8 ms` → **`70.6 ms`** (`min 54.3 ms`, -38.5%)
+  - `capture_screen(ROI 760×570)`: **`26.6 ms`** (`min 18.1 ms`)
+  - `move_cursor(300px)`: `169.9 ms` → **`39.4 ms`** (`min 25.0 ms`, **4.3배 단축**)
+  - `run_actions(3단계 + capture_after)`: **`101.7 ms`** (단일 호출 완료)
+
+### 2. 변경 사유 및 맥락 (Reason/Context)
+- 실시간 타겟 게임 시연 및 코드 프로파일링에서 확인된 캡처 숨김 동기화 지연, 60FPS 메모리 복사 부하, 커서 이동 지연 및 LLM 다중 턴 왕복 병목을 해소하기 위함.
+
+### 3. 영향 파일 (Affected Files)
+- `config/system_config.yaml`
+- `src/floating_ui/config.py`
+- `src/floating_ui/capture_pipewire.py`
+- `src/floating_ui/ipc.py`
+- `src/floating_ui/daemon.py`
+- `src/floating_ui/mcp_server.py`
+- `tests/run_e2e_verification.py`
+- `tests/reaction_game_demo.py`
+- `README.md`
+- `documentation/ai_tool_history.md`

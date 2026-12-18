@@ -40,8 +40,10 @@ class CaptureConfig(BaseModel):
     default_quality: int = 80
     skip_if_unchanged: bool = True
     diff_mad_threshold: float = 0.005
-    hide_overlay_timeout_ms: int = 120
-    hide_overlay_fallback_delay_ms: int = 35
+    hide_overlay_timeout_ms: int = 50
+    hide_overlay_fallback_delay_ms: int = 15
+    webp_method: int = 1
+    resize_filter: str = "bilinear"
     auto_reconnect: bool = True
     reconnect_delay_sec: float = 1.0
     max_reconnect_attempts: int = 5
@@ -54,11 +56,11 @@ class InputConfig(BaseModel):
     uinput_path: str = "/dev/uinput"
     abs_max: int = 65535
     udev_settle_sec: float = 0.25
-    move_duration_ms: int = 180
-    move_step_ms: int = 16
-    action_delay_ms: int = 25
-    type_interval_ms: int = 15
-    key_hold_ms: int = 50
+    move_duration_ms: int = 70
+    move_step_ms: int = 12
+    action_delay_ms: int = 10
+    type_interval_ms: int = 5
+    key_hold_ms: int = 20
     unicode_strategy: str = "ibus_hex"
 
 
@@ -78,9 +80,9 @@ class BlockedRegion(BaseModel):
 
 
 class SafetyConfig(BaseModel):
-    max_actions_per_sec: int = 10
+    max_actions_per_sec: int = 25
     max_consecutive_actions: int = 50
-    click_cooldown_ms: int = 50
+    click_cooldown_ms: int = 20
     max_type_text_len: int = 500
     tool_timeout_ms: int = 15000
     double_esc_enabled: bool = True

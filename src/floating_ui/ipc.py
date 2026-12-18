@@ -7,6 +7,7 @@ import logging
 import os
 import socket
 import struct
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -254,43 +255,80 @@ class IPCServer:
 
 
 class IPCClient:
-    """Synchronous Unix Domain Socket NDJSON client."""
+    """Persistent keep-alive Unix Domain Socket NDJSON client with auto-reconnect."""
 
     def __init__(self, socket_path: str, timeout_ms: int = 15000) -> None:
         self.socket_path = socket_path
         self.timeout_sec = max(0.5, timeout_ms / 1000.0)
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._recv_buf = bytearray()
+
+    def _close_locked(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        self._recv_buf.clear()
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _ensure_connected_locked(self, timeout: float) -> socket.socket:
+        if self._sock is None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect(self.socket_path)
+            self._sock = sock
+            self._recv_buf.clear()
+        else:
+            self._sock.settimeout(timeout)
+        return self._sock
+
+    def _roundtrip_locked(self, raw: bytes, timeout: float) -> dict[str, Any]:
+        sock = self._ensure_connected_locked(timeout)
+        sock.sendall(raw)
+        while True:
+            nl = self._recv_buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._recv_buf[:nl])
+                del self._recv_buf[: nl + 1]
+                return json.loads(line.decode("utf-8"))
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise ConnectionResetError("Daemon closed IPC connection unexpectedly.")
+            self._recv_buf.extend(chunk)
+            if len(self._recv_buf) > _MAX_LINE_BYTES:
+                raise IPCError("IPC response exceeded maximum buffer size.")
 
     def call(self, method: str, params: dict[str, Any] | None = None, timeout_sec: float | None = None) -> dict[str, Any]:
         payload = {"method": method, "params": params or {}}
         raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         timeout = timeout_sec if timeout_sec is not None else self.timeout_sec
 
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        try:
-            sock.connect(self.socket_path)
-            sock.sendall(raw)
-            buf = bytearray()
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    raise IPCError("Daemon closed IPC connection unexpectedly.")
-                buf.extend(chunk)
-                nl = buf.find(b"\n")
-                if nl != -1:
-                    line = bytes(buf[:nl])
-                    return json.loads(line.decode("utf-8"))
-                if len(buf) > _MAX_LINE_BYTES:
-                    raise IPCError("IPC response exceeded maximum buffer size.")
-        except OSError as exc:
-            raise IPCError(f"IPC connection to {self.socket_path} failed: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            raise IPCError(f"Invalid JSON response from daemon: {exc}") from exc
-        finally:
+        with self._lock:
+            had_existing = self._sock is not None
             try:
-                sock.close()
-            except OSError:
-                pass
+                return self._roundtrip_locked(raw, timeout)
+            except (OSError, ConnectionResetError) as first_exc:
+                self._close_locked()
+                if had_existing:
+                    # Transparent 1-shot reconnect on stale keep-alive socket
+                    try:
+                        return self._roundtrip_locked(raw, timeout)
+                    except OSError as retry_exc:
+                        self._close_locked()
+                        raise IPCError(f"IPC connection to {self.socket_path} failed: {retry_exc}") from retry_exc
+                    except json.JSONDecodeError as exc:
+                        self._close_locked()
+                        raise IPCError(f"Invalid JSON response from daemon: {exc}") from exc
+                raise IPCError(f"IPC connection to {self.socket_path} failed: {first_exc}") from first_exc
+            except json.JSONDecodeError as exc:
+                self._close_locked()
+                raise IPCError(f"Invalid JSON response from daemon: {exc}") from exc
 
     def is_daemon_running(self) -> bool:
         try:

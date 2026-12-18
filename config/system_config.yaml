@@ -16,8 +16,10 @@ capture:
   default_quality: 80
   skip_if_unchanged: true
   diff_mad_threshold: 0.005
-  hide_overlay_timeout_ms: 120
-  hide_overlay_fallback_delay_ms: 35
+  hide_overlay_timeout_ms: 50
+  hide_overlay_fallback_delay_ms: 15
+  webp_method: 1
+  resize_filter: "bilinear"
   auto_reconnect: true
   reconnect_delay_sec: 1.0
   max_reconnect_attempts: 5
@@ -26,11 +28,11 @@ input:
   uinput_path: "/dev/uinput"
   abs_max: 65535
   udev_settle_sec: 0.25
-  move_duration_ms: 180
-  move_step_ms: 16
-  action_delay_ms: 25
-  type_interval_ms: 15
-  key_hold_ms: 50
+  move_duration_ms: 70
+  move_step_ms: 12
+  action_delay_ms: 10
+  type_interval_ms: 5
+  key_hold_ms: 20
   unicode_strategy: "ibus_hex"
 
 overlay:
@@ -40,9 +42,9 @@ overlay:
   high_contrast: true
 
 safety:
-  max_actions_per_sec: 10
+  max_actions_per_sec: 25
   max_consecutive_actions: 50
-  click_cooldown_ms: 50
+  click_cooldown_ms: 20
   max_type_text_len: 500
   tool_timeout_ms: 15000
   double_esc_enabled: true

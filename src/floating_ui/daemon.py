@@ -159,6 +159,8 @@ class FloatingUIDaemon:
                 "reconnect_delay_sec": self.config.capture.reconnect_delay_sec,
                 "max_reconnect_attempts": self.config.capture.max_reconnect_attempts,
                 "portal_timeout_sec": self.config.capture.portal_timeout_sec,
+                "webp_method": self.config.capture.webp_method,
+                "resize_filter": self.config.capture.resize_filter,
             }
             valid_params = inspect.signature(ScreenCaptureManager.__init__).parameters
             cap_kwargs = {k: v for k, v in cap_kwargs.items() if k in valid_params}
@@ -196,12 +198,18 @@ class FloatingUIDaemon:
             except Exception as exc:
                 logger.warning("Failed to start DoubleEscMonitor: %s", exc)
 
-        # 6. UNIX signals and stop-file watcher
+        # 6. UNIX signals and stop-file watcher (avoid PyGIDeprecationWarning)
         self._loop = GLib.MainLoop()
-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self._on_terminate_signal)
-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self._on_terminate_signal)
-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_sigusr1)
-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._on_sigusr2)
+        try:
+            from gi.repository import GLibUnix  # type: ignore[import-untyped]
+
+            _add_unix_signal = GLibUnix.signal_add
+        except Exception:
+            _add_unix_signal = GLib.unix_signal_add
+        _add_unix_signal(GLib.PRIORITY_HIGH, signal.SIGTERM, self._on_terminate_signal)
+        _add_unix_signal(GLib.PRIORITY_HIGH, signal.SIGINT, self._on_terminate_signal)
+        _add_unix_signal(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_sigusr1)
+        _add_unix_signal(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._on_sigusr2)
         GLib.timeout_add(500, self._sync_stop_file_state)
 
         try:
@@ -342,10 +350,12 @@ class FloatingUIDaemon:
             Gtk.main_iteration_do(False)
 
     def _smooth_move_to(self, target_x: int, target_y: int, duration_ms: int) -> None:
-        """Interpolate cursor smoothly while syncing uinput and overlay 1:1."""
+        """Interpolate cursor smoothly (distance-proportional) while syncing uinput and overlay 1:1."""
         assert self.uinput is not None
         start_x, start_y = self.cursor_x, self.cursor_y
-        if duration_ms <= 0 or (start_x == target_x and start_y == target_y):
+        dist = math.hypot(target_x - start_x, target_y - start_y)
+        eff_duration = min(duration_ms, int(round(dist * 0.18))) if duration_ms > 0 else 0
+        if eff_duration <= 10 or dist < 12.0 or (start_x == target_x and start_y == target_y):
             self.uinput.move_abs(target_x, target_y)
             self.cursor_x, self.cursor_y = target_x, target_y
             if self.overlay is not None:
@@ -354,8 +364,8 @@ class FloatingUIDaemon:
             return
 
         step_ms = max(8, self.config.input.move_step_ms)
-        steps = max(1, int(math.ceil(duration_ms / step_ms)))
-        step_sec = (duration_ms / 1000.0) / steps
+        steps = max(1, int(math.ceil(eff_duration / step_ms)))
+        step_sec = (eff_duration / 1000.0) / steps
 
         for i in range(1, steps + 1):
             if self.safety.is_stopped():
@@ -469,10 +479,11 @@ class FloatingUIDaemon:
         save_path = params.get("save_path")
 
         if self.overlay is not None and not include_overlay:
+            # Capture prev_seq BEFORE hiding overlay so immediate PipeWire damage frames are never missed
+            prev_seq = self.capture.get_frame_seq()
             self.overlay.set_visibility(False)
             self._pump_gtk_events()
             try:
-                prev_seq = self.capture.get_frame_seq()
                 got_new = self.capture.wait_new_frame(
                     prev_seq,
                     timeout_ms=self.config.capture.hide_overlay_timeout_ms,
@@ -676,6 +687,60 @@ class FloatingUIDaemon:
             res = self.overlay.annotate(op, **kwargs)
         self._pump_gtk_events()
         return res if isinstance(res, dict) else {"ok": True}
+
+    def _rpc_run_actions(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Execute a batch of actions in one IPC round-trip with optional post-action capture."""
+        actions = params.get("actions")
+        if not isinstance(actions, list) or not actions:
+            return {"ok": False, "err": "INVALID_PARAMS", "msg": "'actions' must be a non-empty list."}
+        if len(actions) > 25:
+            return {"ok": False, "err": "TOO_MANY_ACTIONS", "msg": "Maximum 25 actions per batch."}
+
+        allowed = {
+            "move_cursor",
+            "click",
+            "drag",
+            "scroll",
+            "type_text",
+            "press_key",
+            "annotate",
+            "wait",
+        }
+        results: list[dict[str, Any]] = []
+        for idx, step in enumerate(actions):
+            if self.safety.is_stopped():
+                raise SafetyError("EMERGENCY_STOPPED", "Emergency stop triggered during batch execution.")
+            if not isinstance(step, dict) or not isinstance(step.get("tool"), str):
+                return {"ok": False, "err": "INVALID_PARAMS", "msg": f"Step {idx} missing 'tool'."}
+            tool_name = step["tool"]
+            if tool_name not in allowed:
+                return {"ok": False, "err": "INVALID_TOOL", "msg": f"Unsupported batch tool '{tool_name}'."}
+            step_args = {k: v for k, v in step.items() if k != "tool"}
+            if tool_name == "wait":
+                ms = max(0, min(5000, int(step_args.get("ms", 50))))
+                if ms > 0:
+                    time.sleep(ms / 1000.0)
+                results.append({"tool": "wait", "ok": True, "ms": ms})
+                continue
+            handler = getattr(self, f"_rpc_{tool_name}")
+            res = handler(step_args)
+            results.append({"tool": tool_name, **res})
+            if not res.get("ok", False):
+                return {"ok": False, "err": res.get("err", "STEP_FAILED"), "failed_step": idx, "steps": results}
+
+        out: dict[str, Any] = {"ok": True, "steps": results, "pos": [self.cursor_x, self.cursor_y]}
+        capture_after = params.get("capture_after")
+        if capture_after:
+            cap_params = dict(capture_after) if isinstance(capture_after, dict) else {}
+            delay_ms = max(0, min(2000, int(cap_params.pop("delay_ms", 0))))
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+            cap_res = self._rpc_capture_screen(cap_params)
+            if cap_res.get("ok"):
+                out["capture"] = cap_res
+            else:
+                out["capture_error"] = cap_res
+        return out
 
     def _rpc_emergency_stop(self, params: dict[str, Any]) -> dict[str, Any]:
         action = str(params.get("action", "status")).lower()
