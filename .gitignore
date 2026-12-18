@@ -1,0 +1,69 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Packaging & build artifacts
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+.uv/
+
+# Runtime logs, sockets, locks, PIDs, and tokens
+logs/
+*.log
+*.sock
+*.pid
+*.lock
+*.stop
+restore_token.json
+
+# Secrets & local environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Testing, linting & type checking caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# Temporary files & ad-hoc captures
+tmp/
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

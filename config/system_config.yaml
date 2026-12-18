@@ -1,0 +1,66 @@
+# Floating_UI 중앙 시스템 설정 (Rule A: 하드코딩 금지)
+
+ipc:
+  socket_path: "/run/user/${UID}/floating_ui.sock"
+  pid_path: "/run/user/${UID}/floating_ui.pid"
+  timeout_ms: 15000
+  auto_start_daemon: true
+  daemon_start_timeout_ms: 8000
+
+capture:
+  backend: "screencast_pipewire"
+  restore_token_path: "~/.local/state/floating_ui/restore_token.json"
+  portal_timeout_sec: 15.0
+  default_max_width: 1280
+  default_format: "webp"
+  default_quality: 80
+  skip_if_unchanged: true
+  diff_mad_threshold: 0.005
+  hide_overlay_timeout_ms: 120
+  hide_overlay_fallback_delay_ms: 35
+  auto_reconnect: true
+  reconnect_delay_sec: 1.0
+  max_reconnect_attempts: 5
+
+input:
+  uinput_path: "/dev/uinput"
+  abs_max: 65535
+  udev_settle_sec: 0.25
+  move_duration_ms: 180
+  move_step_ms: 16
+  action_delay_ms: 25
+  type_interval_ms: 15
+  key_hold_ms: 50
+  unicode_strategy: "ibus_hex"
+
+overlay:
+  cursor_size: 144
+  fps: 60
+  default_ttl_ms: 5000
+  high_contrast: true
+
+safety:
+  max_actions_per_sec: 10
+  max_consecutive_actions: 50
+  click_cooldown_ms: 50
+  max_type_text_len: 500
+  tool_timeout_ms: 15000
+  double_esc_enabled: true
+  double_esc_window_ms: 450
+  stop_file_path: "/run/user/${UID}/floating_ui.stop"
+  forbidden_shortcuts:
+    - ["Control_L", "Alt_L", "F1"]
+    - ["Control_L", "Alt_L", "F2"]
+    - ["Control_L", "Alt_L", "F3"]
+    - ["Control_L", "Alt_L", "F4"]
+    - ["Control_L", "Alt_L", "F5"]
+    - ["Control_L", "Alt_L", "F6"]
+    - ["Control_L", "Alt_L", "Delete"]
+    - ["Super_L", "l"]
+  blocked_regions: []
+
+logging:
+  level: "INFO"
+  log_dir: "logs"
+  daemon_log_file: "logs/floating_ui_daemon.log"
+  mcp_log_file: "logs/floating_ui_mcp.log"

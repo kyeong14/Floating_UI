@@ -1,0 +1,718 @@
+"""floating-ui-daemon: persistent GTK3 XWayland overlay, uinput, PipeWire capture, and UDS IPC."""
+
+from __future__ import annotations
+
+import os
+
+# Must be set before importing GTK/Gdk so XWayland POPUP + XShape works under Mutter Wayland.
+os.environ["GDK_BACKEND"] = "x11"
+
+import argparse
+import atexit
+import fcntl
+import logging
+import math
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import GLib, Gtk
+
+from floating_ui.capture_pipewire import ScreenCaptureManager
+from floating_ui.config import SystemConfig, find_project_root, load_config
+from floating_ui.display import ScreenBounds, get_screen_bounds
+from floating_ui.input_uinput import UInputController
+from floating_ui.ipc import IPCServer
+from floating_ui.overlay.manager import OverlayManager
+from floating_ui.safety import SafetyError, SafetyGuard
+
+logger = logging.getLogger(__name__)
+
+
+def _setup_logging(config: SystemConfig) -> None:
+    root_dir = find_project_root()
+    log_file = Path(config.logging.daemon_log_file)
+    if not log_file.is_absolute():
+        log_file = root_dir / log_file
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    level = getattr(logging, config.logging.level.upper(), logging.INFO)
+    handlers: list[logging.Handler] = [
+        logging.FileHandler(log_file, encoding="utf-8"),
+    ]
+    if sys.stderr.isatty():
+        handlers.append(logging.StreamHandler(sys.stderr))
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=handlers,
+        force=True,
+    )
+
+
+class FloatingUIDaemon:
+    """Coordinates overlay, uinput, PipeWire screen capture, safety guard, and IPC."""
+
+    def __init__(self, config: SystemConfig, enable_capture: bool = True) -> None:
+        self.config = config
+        self.enable_capture = enable_capture
+        self.screen_bounds: ScreenBounds = get_screen_bounds()
+        self.safety = SafetyGuard(config.safety, self.screen_bounds)
+
+        self.cursor_x: int = self.screen_bounds.min_x + self.screen_bounds.width // 2
+        self.cursor_y: int = self.screen_bounds.min_y + self.screen_bounds.height // 2
+
+        self.uinput: UInputController | None = None
+        self.overlay: OverlayManager | None = None
+        self.capture: ScreenCaptureManager | None = None
+        self.ipc: IPCServer | None = None
+        self.esc_monitor: Any = None
+
+        self._loop: GLib.MainLoop | None = None
+        self._capture_lock = threading.Lock()
+        self._capture_init_thread: threading.Thread | None = None
+        self._last_banner_stopped = False
+        self._shutting_down = False
+        self._pid_path = Path(config.ipc.resolved_pid_path())
+        self._lock_path = self._pid_path.with_suffix(".lock")
+        self._lock_fh: Any = None
+
+    def _acquire_single_instance_lock(self) -> bool:
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = self._lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            return False
+        try:
+            os.chmod(self._lock_path, 0o600)
+        except OSError:
+            pass
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        self._lock_fh = fh
+        return True
+
+    def start(self) -> None:
+        """Initialize subsystems and run the GLib main loop."""
+        if not self._acquire_single_instance_lock():
+            logger.warning("Another floating-ui-daemon instance is already running; exiting.")
+            return
+
+        logger.info(
+            "Starting floating-ui-daemon (screen=%dx%d offset=%d,%d)",
+            self.screen_bounds.width,
+            self.screen_bounds.height,
+            self.screen_bounds.min_x,
+            self.screen_bounds.min_y,
+        )
+
+        self._write_pid_file()
+        atexit.register(self._cleanup)
+
+        # 1. Virtual input device (/dev/uinput)
+        self.uinput = UInputController(
+            uinput_path=self.config.input.uinput_path,
+            abs_max=self.config.input.abs_max,
+            screen_bounds=self.screen_bounds,
+            init_delay_sec=self.config.input.udev_settle_sec,
+        )
+
+        # 2. Transparent overlay (CursorWindow + AnnotationWindow)
+        self.overlay = OverlayManager(
+            screen_x=self.screen_bounds.min_x,
+            screen_y=self.screen_bounds.min_y,
+            width=self.screen_bounds.width,
+            height=self.screen_bounds.height,
+            default_ttl_ms=self.config.overlay.default_ttl_ms,
+            cursor_size=self.config.overlay.cursor_size,
+            fps=self.config.overlay.fps,
+        )
+        self.overlay.start()
+        self.overlay.move_cursor(self.cursor_x, self.cursor_y)
+        self.overlay.set_cursor_state("idle")
+        if self.safety.is_stopped():
+            self._last_banner_stopped = True
+            self.overlay.set_emergency_banner(True)
+
+        # 3. ScreenCast PipeWire capture (initialized asynchronously so IPC comes up immediately)
+        if self.enable_capture:
+            import inspect
+
+            cap_kwargs: dict[str, Any] = {
+                "restore_token_path": self.config.capture.resolved_restore_token_path(),
+                "default_max_width": self.config.capture.default_max_width,
+                "default_format": self.config.capture.default_format,
+                "default_quality": self.config.capture.default_quality,
+                "diff_mad_threshold": self.config.capture.diff_mad_threshold,
+                "auto_reconnect": self.config.capture.auto_reconnect,
+                "reconnect_delay_sec": self.config.capture.reconnect_delay_sec,
+                "max_reconnect_attempts": self.config.capture.max_reconnect_attempts,
+                "portal_timeout_sec": self.config.capture.portal_timeout_sec,
+            }
+            valid_params = inspect.signature(ScreenCaptureManager.__init__).parameters
+            cap_kwargs = {k: v for k, v in cap_kwargs.items() if k in valid_params}
+            self.capture = ScreenCaptureManager(**cap_kwargs)
+            self._capture_init_thread = threading.Thread(
+                target=self._init_capture_background,
+                name="capture-init",
+                daemon=True,
+            )
+            self._capture_init_thread.start()
+
+        # 4. Unix Domain Socket IPC server
+        self.ipc = IPCServer(
+            socket_path=self.config.ipc.resolved_socket_path(),
+            handler=self.handle_request,
+            on_client_disconnect=self._on_client_disconnect,
+        )
+        self.ipc.start()
+
+        # 5. Double-ESC passive emergency stop monitor
+        if self.config.safety.double_esc_enabled:
+            try:
+                from floating_ui.hotkey_esc import DoubleEscMonitor
+
+                self.esc_monitor = DoubleEscMonitor(
+                    window_ms=self.config.safety.double_esc_window_ms,
+                    on_trigger=self._on_double_esc_trigger,
+                )
+                backends = self.esc_monitor.start()
+                logger.info(
+                    "DoubleEscMonitor started (window=%dms, backends=%s)",
+                    self.config.safety.double_esc_window_ms,
+                    backends,
+                )
+            except Exception as exc:
+                logger.warning("Failed to start DoubleEscMonitor: %s", exc)
+
+        # 6. UNIX signals and stop-file watcher
+        self._loop = GLib.MainLoop()
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self._on_terminate_signal)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self._on_terminate_signal)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_sigusr1)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self._on_sigusr2)
+        GLib.timeout_add(500, self._sync_stop_file_state)
+
+        try:
+            self._loop.run()
+        finally:
+            self._cleanup()
+
+    def _init_capture_background(self) -> None:
+        if self.capture is None:
+            return
+        with self._capture_lock:
+            if self.capture.is_ready():
+                return
+            try:
+                ok = self.capture.start(timeout_sec=self.config.capture.portal_timeout_sec)
+                logger.info("Background ScreenCast capture init finished: ready=%s", ok)
+            except Exception as exc:
+                logger.warning("Background ScreenCast capture init failed: %s", exc)
+
+    def _check_capture_ready_nonblocking(self) -> bool:
+        """Non-blocking readiness check; never blocks GLib main loop."""
+        if self.capture is None:
+            return False
+        if self.capture.is_ready():
+            return True
+        if self._capture_init_thread is None or not self._capture_init_thread.is_alive():
+            self._capture_init_thread = threading.Thread(
+                target=self._init_capture_background,
+                name="capture-init",
+                daemon=True,
+            )
+            self._capture_init_thread.start()
+        return False
+
+    def _write_pid_file(self) -> None:
+        try:
+            self._pid_path.parent.mkdir(parents=True, exist_ok=True)
+            self._pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            os.chmod(self._pid_path, 0o600)
+        except OSError as exc:
+            logger.warning("Failed to write PID file %s: %s", self._pid_path, exc)
+
+    def _on_terminate_signal(self) -> bool:
+        logger.info("Received termination signal; shutting down daemon.")
+        if self._loop is not None and self._loop.is_running():
+            self._loop.quit()
+        return False
+
+    def _on_double_esc_trigger(self, backend: str = "unknown") -> None:
+        logger.warning("Double-ESC detected (%s): activating emergency stop.", backend)
+        self.safety.trigger_emergency_stop(f"double_esc:{backend}", write_stop_file=True)
+        if self.uinput is not None:
+            self.uinput.release_all()
+        if self.overlay is not None:
+            self.overlay.set_emergency_banner(True, reason="double_esc")
+            self._last_banner_stopped = True
+            self._pump_gtk_events()
+
+    def _on_sigusr1(self) -> bool:
+        logger.warning("Received SIGUSR1: activating emergency stop.")
+        self.safety.trigger_emergency_stop("SIGUSR1", write_stop_file=True)
+        if self.uinput is not None:
+            self.uinput.release_all()
+        if self.overlay is not None:
+            self.overlay.set_emergency_banner(True, reason="SIGUSR1")
+            self._last_banner_stopped = True
+        return True
+
+    def _on_sigusr2(self) -> bool:
+        logger.info("Received SIGUSR2: resuming from emergency stop.")
+        self.safety.resume_emergency_stop()
+        if self.overlay is not None:
+            self.overlay.set_emergency_banner(False)
+            self._last_banner_stopped = False
+        return True
+
+    def _sync_stop_file_state(self) -> bool:
+        stopped = self.safety.is_stopped()
+        if stopped != self._last_banner_stopped:
+            self._last_banner_stopped = stopped
+            if stopped and self.uinput is not None:
+                self.uinput.release_all()
+            if self.overlay is not None:
+                self.overlay.set_emergency_banner(stopped)
+        return True
+
+    def _on_client_disconnect(self) -> None:
+        if self.uinput is not None:
+            self.uinput.release_all()
+
+    def _cleanup(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        logger.info("Cleaning up floating-ui-daemon resources...")
+        if self.esc_monitor is not None:
+            try:
+                self.esc_monitor.stop()
+            except Exception:
+                pass
+        if self.ipc is not None:
+            try:
+                self.ipc.stop()
+            except Exception:
+                pass
+        if self.uinput is not None:
+            try:
+                self.uinput.release_all()
+                self.uinput.close()
+            except Exception:
+                pass
+        if self.capture is not None:
+            try:
+                self.capture.stop()
+            except Exception:
+                pass
+        if self.overlay is not None:
+            try:
+                self.overlay.stop()
+            except Exception:
+                pass
+        try:
+            if self._pid_path.exists():
+                self._pid_path.unlink()
+        except OSError:
+            pass
+        if self._lock_fh is not None:
+            try:
+                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+                self._lock_fh.close()
+            except OSError:
+                pass
+            self._lock_fh = None
+
+    @staticmethod
+    def _pump_gtk_events() -> None:
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+
+    def _smooth_move_to(self, target_x: int, target_y: int, duration_ms: int) -> None:
+        """Interpolate cursor smoothly while syncing uinput and overlay 1:1."""
+        assert self.uinput is not None
+        start_x, start_y = self.cursor_x, self.cursor_y
+        if duration_ms <= 0 or (start_x == target_x and start_y == target_y):
+            self.uinput.move_abs(target_x, target_y)
+            self.cursor_x, self.cursor_y = target_x, target_y
+            if self.overlay is not None:
+                self.overlay.move_cursor(target_x, target_y)
+                self._pump_gtk_events()
+            return
+
+        step_ms = max(8, self.config.input.move_step_ms)
+        steps = max(1, int(math.ceil(duration_ms / step_ms)))
+        step_sec = (duration_ms / 1000.0) / steps
+
+        for i in range(1, steps + 1):
+            if self.safety.is_stopped():
+                raise SafetyError("EMERGENCY_STOPPED", "Emergency stop triggered during cursor movement.")
+            t = i / steps
+            # Ease-out cubic for natural pointer motion
+            eased = 1.0 - (1.0 - t) ** 3
+            ix = round(start_x + (target_x - start_x) * eased)
+            iy = round(start_y + (target_y - start_y) * eased)
+            self.uinput.move_abs(ix, iy)
+            self.cursor_x, self.cursor_y = ix, iy
+            if self.overlay is not None:
+                self.overlay.move_cursor(ix, iy)
+                self._pump_gtk_events()
+            if i < steps:
+                time.sleep(step_sec)
+
+    # ------------------------------------------------------------------
+    # IPC Request Dispatch
+    # ------------------------------------------------------------------
+
+    def handle_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            handler = getattr(self, f"_rpc_{method}", None)
+            if handler is None:
+                return {"ok": False, "err": "UNKNOWN_METHOD", "msg": f"Unknown IPC method: {method}"}
+            return handler(params)
+        except SafetyError as exc:
+            return exc.to_dict()
+        except Exception as exc:
+            logger.exception("RPC '%s' failed", method)
+            return {"ok": False, "err": "EXECUTION_ERROR", "msg": str(exc)}
+
+    def _rpc_ping(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "pid": os.getpid()}
+
+    def _build_safety_status(self) -> dict[str, Any]:
+        status = self.safety.get_status()
+        if self.esc_monitor is not None:
+            esc_status = self.esc_monitor.get_status()
+            backends = esc_status.get("backends") or []
+            if "evdev" in backends:
+                primary_backend = "evdev"
+            elif "xinput2" in backends:
+                primary_backend = "xinput2"
+            else:
+                primary_backend = "none"
+            status["kill_switch_backend"] = primary_backend
+            status["double_esc"] = esc_status
+        else:
+            status["kill_switch_backend"] = "none"
+        return status
+
+    def _rpc_get_screen_info(self, _params: dict[str, Any]) -> dict[str, Any]:
+        self.screen_bounds = get_screen_bounds()
+        self.safety.update_screen_bounds(self.screen_bounds)
+        overlay_state = self.overlay.get_state() if self.overlay else {}
+        monitors = [
+            {
+                "name": m.name,
+                "x": m.x,
+                "y": m.y,
+                "w": m.width,
+                "h": m.height,
+                "scale": m.scale,
+                "primary": m.primary,
+            }
+            for m in self.screen_bounds.monitors
+        ]
+        return {
+            "ok": True,
+            "screen": {
+                "min_x": self.screen_bounds.min_x,
+                "min_y": self.screen_bounds.min_y,
+                "width": self.screen_bounds.width,
+                "height": self.screen_bounds.height,
+                "monitors": monitors,
+            },
+            "cursor": [self.cursor_x, self.cursor_y],
+            "cursor_state": overlay_state.get("cursor_state", "idle"),
+            "active_annotations": overlay_state.get("active_annotations", []),
+            "capture_ready": bool(self.capture and self.capture.is_ready()),
+            "safety": self._build_safety_status(),
+        }
+
+    def _rpc_capture_screen(self, params: dict[str, Any]) -> dict[str, Any]:
+        self.safety.reset_consecutive_counter()
+        if not self.enable_capture or self.capture is None:
+            return {"ok": False, "err": "CAPTURE_DISABLED", "msg": "Screen capture is disabled."}
+
+        region = params.get("region")
+        if region is not None:
+            self.safety.check_region(region)
+
+        if not self._check_capture_ready_nonblocking():
+            cap_status = self.capture.get_status() if hasattr(self.capture, "get_status") else {}
+            return {
+                "ok": False,
+                "err": "CAPTURE_NOT_READY",
+                "msg": "ScreenCast portal session is not ready (initializing or awaiting user approval).",
+                "capture_status": cap_status,
+            }
+
+        include_overlay = bool(params.get("include_overlay", False))
+        raw_max_width = params.get("max_width")
+        max_width = int(raw_max_width) if raw_max_width is not None else None
+        fmt = str(params.get("format", self.config.capture.default_format)).lower()
+        quality = int(params.get("quality", self.config.capture.default_quality))
+        skip_if_unchanged = bool(params.get("skip_if_unchanged", self.config.capture.skip_if_unchanged))
+        show_grid = bool(params.get("show_grid", False))
+        save_path = params.get("save_path")
+
+        if self.overlay is not None and not include_overlay:
+            self.overlay.set_visibility(False)
+            self._pump_gtk_events()
+            try:
+                prev_seq = self.capture.get_frame_seq()
+                got_new = self.capture.wait_new_frame(
+                    prev_seq,
+                    timeout_ms=self.config.capture.hide_overlay_timeout_ms,
+                )
+                if not got_new and self.config.capture.hide_overlay_fallback_delay_ms > 0:
+                    time.sleep(self.config.capture.hide_overlay_fallback_delay_ms / 1000.0)
+                result = self.capture.capture(
+                    region=region,
+                    include_overlay=False,
+                    max_width=max_width,
+                    fmt=fmt,
+                    quality=quality,
+                    skip_if_unchanged=skip_if_unchanged,
+                    show_grid=show_grid,
+                    save_path=save_path,
+                )
+            finally:
+                self.overlay.set_visibility(True)
+                self._pump_gtk_events()
+        else:
+            result = self.capture.capture(
+                region=region,
+                include_overlay=include_overlay,
+                max_width=max_width,
+                fmt=fmt,
+                quality=quality,
+                skip_if_unchanged=skip_if_unchanged,
+                show_grid=show_grid,
+                save_path=save_path,
+            )
+
+        if result.get("ok"):
+            result["cursor"] = [self.cursor_x, self.cursor_y]
+        return result
+
+    def _rpc_move_cursor(self, params: dict[str, Any]) -> dict[str, Any]:
+        x = params.get("x")
+        y = params.get("y")
+        state = params.get("state")
+        label = params.get("label")
+        duration_ms = int(params.get("duration_ms", self.config.input.move_duration_ms))
+
+        if x is not None or y is not None:
+            if x is None or y is None:
+                return {"ok": False, "err": "INVALID_PARAMS", "msg": "Both x and y must be provided together."}
+            ix, iy = int(x), int(y)
+            self.safety.check_coords(ix, iy)
+            self.safety.check_and_record_action(is_click=False)
+            if self.overlay is not None and state:
+                self.overlay.set_cursor_state(str(state), label=label)
+            self._smooth_move_to(ix, iy, duration_ms)
+        elif state is not None or label is not None:
+            if self.overlay is not None:
+                self.overlay.set_cursor_state(str(state or "idle"), label=label)
+                self._pump_gtk_events()
+
+        return {"ok": True, "pos": [self.cursor_x, self.cursor_y]}
+
+    def _rpc_click(self, params: dict[str, Any]) -> dict[str, Any]:
+        assert self.uinput is not None
+        x = params.get("x")
+        y = params.get("y")
+        button = str(params.get("button", "left"))
+        count = int(params.get("count", 1))
+        modifiers = params.get("modifiers") or []
+
+        if count < 1 or count > 3:
+            return {"ok": False, "err": "INVALID_PARAMS", "msg": "count must be 1, 2, or 3."}
+
+        if modifiers:
+            self.safety.check_keys(modifiers)
+
+        if x is not None or y is not None:
+            if x is None or y is None:
+                return {"ok": False, "err": "INVALID_PARAMS", "msg": "Both x and y must be provided together."}
+            ix, iy = int(x), int(y)
+            self.safety.check_coords(ix, iy)
+        else:
+            ix, iy = self.cursor_x, self.cursor_y
+            self.safety.check_coords(ix, iy)
+
+        self.safety.check_and_record_action(is_click=True)
+
+        if ix != self.cursor_x or iy != self.cursor_y:
+            self._smooth_move_to(ix, iy, self.config.input.move_duration_ms)
+
+        if self.overlay is not None:
+            self.overlay.set_cursor_state("clicking")
+            self.overlay.trigger_click_ripple()
+            self._pump_gtk_events()
+
+        try:
+            self.uinput.click(button=button, count=count, modifiers=modifiers or None)
+        finally:
+            if self.overlay is not None:
+                self.overlay.set_cursor_state("idle")
+                self._pump_gtk_events()
+
+        return {"ok": True, "pos": [self.cursor_x, self.cursor_y]}
+
+    def _rpc_drag(self, params: dict[str, Any]) -> dict[str, Any]:
+        assert self.uinput is not None
+        sx, sy = int(params["start_x"]), int(params["start_y"])
+        ex, ey = int(params["end_x"]), int(params["end_y"])
+        button = str(params.get("button", "left"))
+        duration_ms = int(params.get("duration_ms", 300))
+
+        self.safety.check_coords(sx, sy)
+        self.safety.check_coords(ex, ey)
+        self.safety.check_and_record_action(is_click=True)
+
+        self._smooth_move_to(sx, sy, min(120, self.config.input.move_duration_ms))
+        if self.overlay is not None:
+            self.overlay.set_cursor_state("clicking")
+            self._pump_gtk_events()
+
+        self.uinput.mouse_down(button=button)
+        try:
+            time.sleep(self.config.input.action_delay_ms / 1000.0)
+            self._smooth_move_to(ex, ey, duration_ms)
+            time.sleep(self.config.input.action_delay_ms / 1000.0)
+        finally:
+            self.uinput.mouse_up(button=button)
+            if self.overlay is not None:
+                self.overlay.set_cursor_state("idle")
+                self._pump_gtk_events()
+
+        return {"ok": True, "pos": [self.cursor_x, self.cursor_y]}
+
+    def _rpc_scroll(self, params: dict[str, Any]) -> dict[str, Any]:
+        assert self.uinput is not None
+        dx = int(params.get("dx", 0))
+        dy = int(params.get("dy", 0))
+        x = params.get("x")
+        y = params.get("y")
+
+        if x is not None or y is not None:
+            if x is None or y is None:
+                return {"ok": False, "err": "INVALID_PARAMS", "msg": "Both x and y must be provided together."}
+            ix, iy = int(x), int(y)
+            self.safety.check_coords(ix, iy)
+        else:
+            ix, iy = self.cursor_x, self.cursor_y
+
+        self.safety.check_and_record_action(is_click=False)
+        if ix != self.cursor_x or iy != self.cursor_y:
+            self._smooth_move_to(ix, iy, min(120, self.config.input.move_duration_ms))
+
+        self.uinput.scroll(dx=dx, dy=dy)
+        return {"ok": True, "pos": [self.cursor_x, self.cursor_y]}
+
+    def _rpc_type_text(self, params: dict[str, Any]) -> dict[str, Any]:
+        assert self.uinput is not None
+        text = str(params["text"])
+        interval_ms = int(params.get("interval_ms", self.config.input.type_interval_ms))
+        submit = bool(params.get("submit", False))
+
+        self.safety.check_text(text)
+        self.safety.check_and_record_action(is_click=False)
+
+        if self.overlay is not None:
+            self.overlay.set_cursor_state("typing")
+            self._pump_gtk_events()
+        try:
+            self.uinput.type_text(text=text, interval_ms=interval_ms, submit=submit)
+        finally:
+            if self.overlay is not None:
+                self.overlay.set_cursor_state("idle")
+                self._pump_gtk_events()
+
+        return {"ok": True, "len": len(text)}
+
+    def _rpc_press_key(self, params: dict[str, Any]) -> dict[str, Any]:
+        assert self.uinput is not None
+        keys = params["keys"]
+        hold_ms = int(params.get("hold_ms", self.config.input.key_hold_ms))
+
+        self.safety.check_keys(keys)
+        self.safety.check_and_record_action(is_click=False)
+
+        if self.overlay is not None:
+            self.overlay.set_cursor_state("typing")
+            self._pump_gtk_events()
+        try:
+            self.uinput.press_key(keys=keys, hold_ms=hold_ms)
+        finally:
+            if self.overlay is not None:
+                self.overlay.set_cursor_state("idle")
+                self._pump_gtk_events()
+
+        return {"ok": True}
+
+    def _rpc_annotate(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.overlay is None:
+            return {"ok": False, "err": "OVERLAY_UNAVAILABLE", "msg": "Overlay manager is not running."}
+        op = str(params.get("op", "text"))
+        if op == "clear":
+            res = self.overlay.clear_annotations(ids=params.get("ids"))
+        else:
+            kwargs = {k: v for k, v in params.items() if k != "op" and v is not None}
+            res = self.overlay.annotate(op, **kwargs)
+        self._pump_gtk_events()
+        return res if isinstance(res, dict) else {"ok": True}
+
+    def _rpc_emergency_stop(self, params: dict[str, Any]) -> dict[str, Any]:
+        action = str(params.get("action", "status")).lower()
+        if action == "stop":
+            status = self.safety.trigger_emergency_stop("ipc", write_stop_file=True)
+            if self.uinput is not None:
+                self.uinput.release_all()
+            if self.overlay is not None:
+                self.overlay.set_emergency_banner(True)
+                self._last_banner_stopped = True
+                self._pump_gtk_events()
+            return {"ok": True, **status}
+        if action == "resume":
+            status = self.safety.resume_emergency_stop()
+            if self.overlay is not None:
+                self.overlay.set_emergency_banner(False)
+                self._last_banner_stopped = False
+                self._pump_gtk_events()
+            return {"ok": True, **status}
+        if action == "status":
+            return {"ok": True, **self._build_safety_status()}
+        return {"ok": False, "err": "INVALID_ACTION", "msg": f"Unsupported action '{action}'."}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Floating_UI persistent overlay & input daemon")
+    parser.add_argument("--config", type=str, default=None, help="Path to system_config.yaml")
+    parser.add_argument("--no-capture", action="store_true", help="Disable PipeWire ScreenCast capture")
+    args = parser.parse_args(argv)
+
+    config = load_config(args.config)
+    _setup_logging(config)
+
+    daemon = FloatingUIDaemon(config=config, enable_capture=not args.no_capture)
+    daemon.start()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

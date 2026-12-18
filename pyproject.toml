@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "floating-ui"
+version = "0.1.0"
+description = "Linux Wayland/XWayland floating AI cursor, transparent click-through overlay, and MCP debugging server"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+    "Pillow>=10.0",
+    "pycairo>=1.20",
+]
+
+[project.scripts]
+floating-ui-daemon = "floating_ui.daemon:main"
+floating-ui-mcp = "floating_ui.mcp_server:main"
+floating-ui-stop = "floating_ui.cli_stop:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
