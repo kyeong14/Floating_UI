@@ -155,3 +155,20 @@
 - `tests/reaction_game_demo.py`
 - `README.md`
 - `documentation/ai_tool_history.md`
+
+---
+
+## 2026-12-19 00:16 (KST) — 실환경 반응속도 최종 재측정 및 타겟 게임 5라운드 검증 완료
+
+### 1. 수행 활동 (Activity)
+- 타겟 클릭 게임(`tests/reaction_game_demo.py`) 5라운드 연속 실전 테스트 및 테스트 창 자동 종료 검증 완료 (`5/5 명중`, `#9 → #1 → #8 → #7 → #5`).
+- 최종 실측 수치:
+  - IPC `ping` (keep-alive): 평균 **0.077 ms** (최소 **0.048 ms**, 최적화 전 0.140 ms 대비 -45.0%)
+  - 전체 화면 캡처 (`include_overlay=False`): 평균 **60.0 ms** (최소 **39.3 ms**, 최적화 전 114.8 ms 대비 -47.7%)
+  - ROI 캡처 (`760×570`): 평균 **42.7 ms** (최소 **27.0 ms**)
+  - 커서 이동 (`300px`): 평균 **44.3 ms** (최소 **25.0 ms**, 최적화 전 169.9 ms 대비 -73.9%)
+  - 게임 1라운드 전체 루프 (ROI 캡처 → 감지 → 오버레이 주석 → 이동 → 클릭): 평균 **159.2 ms** (최소 **141.5 ms**)
+
+### 2. 영향 파일 (Affected Files)
+- `README.md`
+- `documentation/ai_tool_history.md`

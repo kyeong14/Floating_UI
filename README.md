@@ -103,6 +103,15 @@ floating-ui-daemon
   floating-ui-stop --resume # 안전 확인 후 재개
   ```
 
+### 실측 반응속도 벤치마크 (Ubuntu 26.04 / GNOME 50.1 Wayland, 1920×1080)
+| 항목 | 평균 | 최소 |
+|---|---:|---:|
+| IPC `ping` (keep-alive UDS) | **0.077 ms** | 0.048 ms |
+| 전체 화면 캡처 (`include_overlay=False`, WebP) | **60.0 ms** | 39.3 ms |
+| ROI 영역 캡처 (`760×570`, WebP) | **42.7 ms** | 27.0 ms |
+| 커서 이동 (`300px`) | **44.3 ms** | 25.0 ms |
+| 타겟 게임 1사이클 (캡처+감지+오버레이+클릭) | **159.2 ms** | 141.5 ms |
+
 ---
 
 ## English
@@ -201,6 +210,15 @@ floating-ui-daemon
   floating-ui-stop --status # Check kill switch status
   floating-ui-stop --resume # Resume after verifying safety
   ```
+
+### Measured Latency Benchmarks (Ubuntu 26.04 / GNOME 50.1 Wayland, 1920×1080)
+| Metric | Average | Min |
+|---|---:|---:|
+| IPC `ping` (keep-alive UDS) | **0.077 ms** | 0.048 ms |
+| Full-screen capture (`include_overlay=False`, WebP) | **60.0 ms** | 39.3 ms |
+| ROI capture (`760×570`, WebP) | **42.7 ms** | 27.0 ms |
+| Cursor move (`300px`) | **44.3 ms** | 25.0 ms |
+| Target game full loop (capture + detect + overlay + click) | **159.2 ms** | 141.5 ms |
 
 ---
 
