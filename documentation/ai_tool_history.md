@@ -199,3 +199,16 @@
 - `src/floating_ui/cli_scope.py` (신규)
 - `README.md`
 - `documentation/ai_tool_history.md`
+
+---
+
+## 2026-12-20 12:11 (KST) — `evdev` 전역 `ESC×2` 즉시 활성화 가이드 및 MCP 클라이언트 안내 문서 보강
+
+### 1. 수행 활동 (Activity)
+- `floating-ui` 패키지 편집 설치 최신화 완료 (`~/.local/bin/floating-ui-scope` 포함 4종 CLI 엔트리포인트 반영 및 `floating-ui-scope --status` 검증).
+- 실사용 환경에서 네이티브 Wayland 창(Chrome·Antigravity) 포커스 시 `evdev` 백엔드 활성화를 위한 즉시 적용 명령(`sudo setfacl -m u:$USER:r /dev/input/event*`) 적용 및 `kill_switch_backend: "evdev"` (`backends: ["evdev", "xinput2"]`) 동작 확인.
+- `README.md`(한국어·영어)에 `evdev` 즉시 활성화(`setfacl`) 방법과 지원 MCP 클라이언트 안내 추가.
+
+### 2. 영향 파일 (Affected Files)
+- `README.md`
+- `documentation/ai_tool_history.md`

@@ -105,10 +105,15 @@ floating-ui-daemon
 ### 긴급 중단 (Kill Switch — `ESC×2`)
 - **발동**: 키보드 **`ESC` 키를 450ms 이내에 2회 연속 입력**하면 모든 AI 입력이 즉시 차단되고 눌린 키/버튼이 해제되며 화면 상단에 적색 배너(`⛔ AI 입력 중단됨 (ESC×2 긴급중단)`)가 표시됩니다.
 - **단일 `ESC` 비간섭**: 일반 앱의 단일 `ESC` 입력은 가로채지 않습니다.
-- **완전 전역 감지 (`evdev`) 활성화 (선택)**: 기본으로 추가 권한 없이 `XInput2`가 즉시 동작하며, 네이티브 Wayland 창까지 100% 전역 감지하려면 아래 명령 후 재로그인하세요:
+- **완전 전역 감지 (`evdev`) 활성화 (권장)**: 기본 `XInput2` 백엔드는 XWayland 창 포커스 시에만 `ESC`를 수신합니다. Chrome·Antigravity 등 **모든 네이티브 Wayland 창에서 100% 전역 `ESC×2` 감지**를 켜려면:
   ```bash
+  # 1) 재로그인 없이 현재 세션 즉시 적용
+  sudo setfacl -m u:$USER:r /dev/input/event* && pkill -TERM -f floating_ui.daemon
+
+  # 2) 재부팅 후에도 영구 적용 (다음 로그인부터 자동 반영)
   sudo usermod -aG input "$USER"
   ```
+- **지원 MCP 클라이언트 안내**: 로컬 `stdio` MCP를 지원하는 클라이언트(Antigravity, Gemini CLI, Claude Desktop, Cursor, VS Code 등)에서 사용 가능합니다. 웹 브라우저 서비스(`gemini.google.com` 등)는 로컬 `stdio` MCP 등록을 지원하지 않습니다.
 - **보조 제어 CLI**:
   ```bash
   floating-ui-stop          # 수동 긴급 중단 (플래그 파일 + SIGUSR1 + IPC)
@@ -226,10 +231,15 @@ Restrict what the AI can see and click to a single window or a bounded region:
 ### Emergency Stop (Kill Switch — `ESC×2`)
 - **Trigger**: Press **`ESC` twice within 450ms** to immediately block all AI input, release any held keys/buttons, and show a red top banner (`⛔ AI 입력 중단됨 (ESC×2 긴급중단)`).
 - **Zero Swallow on Single `ESC`**: Normal single `ESC` presses pass through untouched to active applications.
-- **Full Global Detection (`evdev`, Optional)**: Works out of the box with `XInput2` (no extra privileges). To also detect Double-ESC while focused on native Wayland windows, add your user to the `input` group once and re-login:
+- **Full Global Detection (`evdev`, Recommended)**: The default `XInput2` backend only receives `ESC` when an XWayland window is focused. To detect Double-ESC across **all native Wayland windows** (Chrome, Antigravity, GNOME apps, etc.):
   ```bash
+  # 1) Apply immediately without re-login
+  sudo setfacl -m u:$USER:r /dev/input/event* && pkill -TERM -f floating_ui.daemon
+
+  # 2) Persist across reboots (effective on next login)
   sudo usermod -aG input "$USER"
   ```
+- **Supported MCP Clients**: Works with any local `stdio` MCP client (Antigravity, Gemini CLI, Claude Desktop, Cursor, VS Code, etc.). Browser-only web apps such as `gemini.google.com` do not support registering local `stdio` MCP servers.
 - **Fallback CLI Controls**:
   ```bash
   floating-ui-stop          # Trigger emergency stop (flag file + SIGUSR1 + IPC)
