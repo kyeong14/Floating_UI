@@ -45,6 +45,7 @@ overlay:
   default_ttl_ms: 5000
   high_contrast: true
   show_region_border: true
+  auto_hide_cursor_ms: 2000
 
 safety:
   max_actions_per_sec: 25

@@ -212,3 +212,22 @@
 ### 2. 영향 파일 (Affected Files)
 - `README.md`
 - `documentation/ai_tool_history.md`
+
+---
+
+## 2026-12-21 00:52 (KST) — AI 유휴(`idle`) 시 마우스 포인터 자동 숨김 기능 추가
+
+### 1. 수행 활동 (Activity)
+- `config/system_config.yaml`, `src/floating_ui/config.py`: `overlay.auto_hide_cursor_ms: 2000` 중앙 설정 추가 (`0` 설정 시 비활성화).
+- `src/floating_ui/overlay/manager.py`, `src/floating_ui/daemon.py`:
+  - 데몬 기동 직후(유휴 상태)에는 AI 커서를 숨김 상태로 시작(`wake=False`).
+  - `move_cursor`, `click`, `trigger_click_ripple`, `set_cursor_state` 등 AI 액션이 시작되면 즉시 커서를 표시하고, 마지막 동작 후 `auto_hide_cursor_ms`(기본 2초) 경과 시 자동으로 `idle` 복귀 및 `CursorWindow` 숨김 + 애니메이션 정지(CPU 0%).
+  - `set_visibility(True)`(캡처 복원) 시 유휴 숨김 상태가 의도치 않게 풀리지 않도록 `_should_show_cursor()` 단일 조건으로 통합.
+- 실환경 검증: 데몬 재기동 후 부팅 숨김 → `move_cursor` 즉시 표시(`observing`) → 2.3초 무동작 후 자동 숨김(`idle`) 전환 확인 (`LIVE_AUTO_HIDE_VERIFIED_OK`).
+
+### 2. 영향 파일 (Affected Files)
+- `config/system_config.yaml`
+- `src/floating_ui/config.py`
+- `src/floating_ui/overlay/manager.py`
+- `src/floating_ui/daemon.py`
+- `documentation/ai_tool_history.md`

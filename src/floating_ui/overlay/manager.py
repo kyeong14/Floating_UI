@@ -13,7 +13,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 from .annotation_window import AnnotationWindow
 from .cursor_window import CursorWindow
@@ -54,12 +54,14 @@ class OverlayManager:
         default_ttl_ms: int = 5000,
         cursor_size: int = 144,
         fps: int = 60,
+        auto_hide_cursor_ms: int = 2000,
     ) -> None:
         self._screen_x = int(screen_x)
         self._screen_y = int(screen_y)
         self._width = max(1, int(width))
         self._height = max(1, int(height))
         self._default_ttl_ms = max(0, int(default_ttl_ms))
+        self._auto_hide_cursor_ms = max(0, int(auto_hide_cursor_ms))
 
         self._visible: bool = True
         self._emergency_banner: bool = False
@@ -68,6 +70,8 @@ class OverlayManager:
         self._region: Optional[tuple[int, int, int, int]] = None
         self._show_region_border: bool = True
         self._window_title: Optional[str] = None
+        self._cursor_idle_hidden: bool = self._auto_hide_cursor_ms > 0
+        self._idle_hide_timer_id: Optional[int] = None
 
         self._cursor_window = CursorWindow(size=cursor_size, fps=fps)
         self._annotation_window = AnnotationWindow(
@@ -86,24 +90,68 @@ class OverlayManager:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _should_show_cursor(self) -> bool:
+        return bool(
+            self._started
+            and self._visible
+            and self._share_mode != "window"
+            and not self._cursor_idle_hidden
+        )
+
+    def _cancel_idle_hide_timer(self) -> None:
+        if self._idle_hide_timer_id is not None:
+            try:
+                GLib.source_remove(self._idle_hide_timer_id)
+            except Exception:
+                pass
+            self._idle_hide_timer_id = None
+
+    def _schedule_idle_hide(self) -> None:
+        self._cancel_idle_hide_timer()
+        if (
+            self._auto_hide_cursor_ms > 0
+            and self._started
+            and self._share_mode != "window"
+            and not self._cursor_idle_hidden
+        ):
+            self._idle_hide_timer_id = GLib.timeout_add(
+                self._auto_hide_cursor_ms, self._on_idle_hide_timeout
+            )
+
+    def _on_idle_hide_timeout(self) -> bool:
+        self._idle_hide_timer_id = None
+        self._cursor_idle_hidden = True
+        self._cursor_window.set_state("idle", label=None)
+        self._cursor_window.stop_animations()
+        self._cursor_window.set_visible_overlay(False)
+        Gdk.flush()
+        return False
+
+    def _wake_cursor(self, *, schedule_hide: bool = True) -> None:
+        self._cancel_idle_hide_timer()
+        self._cursor_idle_hidden = False
+        if self._should_show_cursor():
+            self._cursor_window.set_visible_overlay(True)
+        if schedule_hide:
+            self._schedule_idle_hide()
+
     def start(self) -> None:
-        """Start the overlay: show cursor window only; keep annotations hidden."""
+        """Start the overlay; keep cursor hidden when idle auto-hide is enabled."""
         if self._started:
             return
         self._started = True
-        self._cursor_window.set_visible_overlay(
-            self._visible and self._share_mode != "window"
-        )
+        self._cursor_window.set_visible_overlay(self._should_show_cursor())
         # Annotation window stays hidden until annotations, banner, or mode chrome exist
         self._annotation_window.set_visible_overlay(self._visible)
         xsync(self._cursor_window)
         logger.info(
-            "OverlayManager started (%dx%d at %d,%d, mode=%s)",
+            "OverlayManager started (%dx%d at %d,%d, mode=%s, auto_hide_ms=%d)",
             self._width,
             self._height,
             self._screen_x,
             self._screen_y,
             self._share_mode,
+            self._auto_hide_cursor_ms,
         )
 
     def stop(self) -> None:
@@ -111,6 +159,7 @@ class OverlayManager:
         if not self._started:
             return
         self._started = False
+        self._cancel_idle_hide_timer()
         try:
             self._cursor_window.stop_animations()
             self._annotation_window.stop_timers()
@@ -167,8 +216,9 @@ class OverlayManager:
         if normalized == "monitor":
             self._annotation_window.set_share_mode("monitor")
             if self._started:
-                self._cursor_window.set_visible_overlay(self._visible)
+                self._cursor_window.set_visible_overlay(self._should_show_cursor())
         elif normalized == "window":
+            self._cancel_idle_hide_timer()
             self._cursor_window.stop_animations()
             self._cursor_window.set_visible_overlay(False)
             self._annotation_window.set_share_mode(
@@ -188,7 +238,7 @@ class OverlayManager:
             # Center AI cursor inside allowed region
             self._cursor_window.set_position(rx + rw // 2, ry + rh // 2)
             if self._started:
-                self._cursor_window.set_visible_overlay(self._visible)
+                self._cursor_window.set_visible_overlay(self._should_show_cursor())
 
         while Gtk.events_pending():
             Gtk.main_iteration_do(False)
@@ -208,9 +258,7 @@ class OverlayManager:
                 if self._region is not None
                 else None
             ),
-            "cursor_visible": bool(
-                self._visible and self._share_mode != "window"
-            ),
+            "cursor_visible": self._should_show_cursor(),
         }
 
     # ------------------------------------------------------------------
@@ -224,6 +272,7 @@ class OverlayManager:
         *,
         trail: bool = False,
         coord_space: Optional[str] = None,
+        wake: bool = True,
     ) -> None:
         """Move AI virtual cursor to logical screen coordinates (x, y).
 
@@ -240,6 +289,8 @@ class OverlayManager:
             gy += self._region[1]
 
         self._cursor_window.set_position(gx, gy)
+        if wake and self._share_mode != "window":
+            self._wake_cursor(schedule_hide=True)
         if trail and self._visible and self._share_mode != "window":
             self._annotation_window.add_trail_point(gx, gy)
 
@@ -248,14 +299,23 @@ class OverlayManager:
         self._cursor_window.set_state(state, label=label)
         if self._share_mode == "window":
             # Keep cursor animations stopped while hidden in window mode
+            self._cancel_idle_hide_timer()
             self._cursor_window.stop_animations()
             self._annotation_window.set_window_status(state, label=label)
+            return
+
+        if state == "idle" and label is None:
+            if not self._cursor_idle_hidden:
+                self._schedule_idle_hide()
+        else:
+            self._wake_cursor(schedule_hide=True)
 
     def trigger_click_ripple(self) -> None:
         """Play click ripple feedback at the current cursor hotspot."""
         if self._share_mode == "window":
             self._annotation_window.set_window_status("clicking")
             return
+        self._wake_cursor(schedule_hide=True)
         self._cursor_window.trigger_click_ripple()
 
     # ------------------------------------------------------------------
@@ -339,9 +399,7 @@ class OverlayManager:
         completes in XWayland before waiting for a fresh PipeWire frame.
         """
         self._visible = bool(visible)
-        self._cursor_window.set_visible_overlay(
-            self._visible and self._share_mode != "window"
-        )
+        self._cursor_window.set_visible_overlay(self._should_show_cursor())
         self._annotation_window.set_visible_overlay(self._visible)
         # Process pending GTK draw/unmap events and flush+sync X11
         while Gtk.events_pending():
@@ -374,9 +432,8 @@ class OverlayManager:
                 if self._region is not None
                 else None
             ),
-            "cursor_visible": bool(
-                self._visible and self._share_mode != "window"
-            ),
+            "cursor_visible": self._should_show_cursor(),
+            "cursor_idle_hidden": self._cursor_idle_hidden,
             "cursor_pos": [cx, cy],
             "cursor_state": self._cursor_window.state,
             "active_annotations": self._annotation_window.get_active_ids(),

@@ -87,6 +87,7 @@ class OverlayConfig(BaseModel):
     default_ttl_ms: int = 5000
     high_contrast: bool = True
     show_region_border: bool = True
+    auto_hide_cursor_ms: int = 2000
 
 
 class BlockedRegion(BaseModel):

@@ -149,9 +149,10 @@ class FloatingUIDaemon:
             default_ttl_ms=self.config.overlay.default_ttl_ms,
             cursor_size=self.config.overlay.cursor_size,
             fps=self.config.overlay.fps,
+            auto_hide_cursor_ms=self.config.overlay.auto_hide_cursor_ms,
         )
         self.overlay.start()
-        self.overlay.move_cursor(self.cursor_x, self.cursor_y)
+        self.overlay.move_cursor(self.cursor_x, self.cursor_y, wake=False)
         self.overlay.set_cursor_state("idle")
         if self.safety.is_stopped():
             self._last_banner_stopped = True
