@@ -5,6 +5,20 @@ All notable changes to **Floating_UI** are documented in this file.
 
 ---
 
+## [0.3.2] — 2026-12-21
+
+### 한국어 (Korean)
+- **`show_grid` 원본 논리/로컬 좌표 표기** (`capture_pipewire.py`, `portal_window_session.py`): 다운스케일된 이미지(예: 1280×720)에서도 눈금 숫자를 실제 `click(x, y)` 좌표(`coord_space` 기준 200~1800 / 200~1000)로 표시해 AI 클릭 정확도 향상.
+- **빈 오버레이 시 캡처 숨김/대기 생략** (`overlay/manager.py`, `daemon.py`): 커서·주석·영역 테두리·비상 배너가 모두 숨겨진 뒤 80ms 이상 경과한 유휴 상태에서는 `include_overlay=False` 캡처 시 불필요한 숨김·프레임 대기 생략(잔상 방어 포함, 평균 `54.1 ms` / 최소 `46.2 ms`).
+- **읽기 전용 환경 진단 스크립트 추가** (`scripts/setup_linux.sh`): 디스플레이·Python/GTK3/GStreamer/PipeWire/xclip·`/dev/uinput`·`evdev`·CLI 설치 상태를 시스템 변경 없이 1회 점검.
+
+### English
+- **Logical/Local Coordinate `show_grid` Labels** (`capture_pipewire.py`, `portal_window_session.py`): Grid labels now match actual `click(x, y)` coordinates in the active `coord_space` even on downscaled images.
+- **Fast-Path Capture When Overlay Is Empty** (`overlay/manager.py`, `daemon.py`): Skips unnecessary overlay hide/wait cycles during `include_overlay=False` captures when all overlay elements have been hidden for ≥ 80ms (`54.1 ms` avg / `46.2 ms` min).
+- **Read-Only Environment Check Script** (`scripts/setup_linux.sh`): Non-destructive diagnostic script checking Wayland/XWayland, GTK3/PipeWire/xclip, `/dev/uinput`, `evdev`, and CLI entrypoints.
+
+---
+
 ## [0.3.1] — 2026-12-21
 
 ### 한국어 (Korean)

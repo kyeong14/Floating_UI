@@ -231,3 +231,24 @@
 - `src/floating_ui/overlay/manager.py`
 - `src/floating_ui/daemon.py`
 - `documentation/ai_tool_history.md`
+
+---
+
+## 2026-12-21 01:09 (KST) — `show_grid` 논리좌표 표기, 빈 오버레이 고속 캡처, 읽기 전용 진단 스크립트 추가 (`v0.3.2`)
+
+### 1. 수행 활동 (Activity)
+- `src/floating_ui/capture_pipewire.py`, `src/floating_ui/portal_window_session.py`: `_draw_coord_grid`가 `origin_x/y`, `scale_x/y`를 반영해 전송 해상도와 무관하게 실제 `click(x, y)` `coord_space` 기준 눈금(`200..1800` / `200..1000`)을 그리도록 개선.
+- `src/floating_ui/overlay/manager.py`, `src/floating_ui/daemon.py`: `has_visible_overlay(grace_ms=80)` 도입 — 커서·주석·영역 테두리·비상 배너가 모두 비어 있고 마지막 숨김 후 80ms 이상 경과한 경우에만 `include_overlay=False` 숨김/대기를 생략(잔상 0%).
+- `scripts/setup_linux.sh`: 100% 읽기 전용 Linux 환경·권한 진단 스크립트 신규 작성 (`PASS=14, WARN=0, FAIL=0` 확인).
+- 실환경 검증: `IDLE_FAST_CAPTURE` 평균 `54.1 ms` (최소 `46.2 ms`), `ACTIVE_HIDE_CAPTURE` `67.6 ms`, `show_grid=True` 1280×720 WebP 이미지에 원본 `1920×1080` 논리좌표 눈금 정상 렌더링 시각 확인.
+- `README.md`(한국어·영어) 및 `CHANGELOG.md`(`v0.3.2`) 동시 갱신 완료.
+
+### 2. 영향 파일 (Affected Files)
+- `src/floating_ui/capture_pipewire.py`
+- `src/floating_ui/portal_window_session.py`
+- `src/floating_ui/overlay/manager.py`
+- `src/floating_ui/daemon.py`
+- `scripts/setup_linux.sh`
+- `README.md`
+- `CHANGELOG.md`
+- `documentation/ai_tool_history.md`

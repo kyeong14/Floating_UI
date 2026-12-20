@@ -40,6 +40,7 @@ floating-ui-mcp  ──(Unix Domain Socket, 0600, SO_PEERCRED)──▶  floatin
 ```bash
 git clone https://github.com/kyeong14/Floating_UI.git
 cd Floating_UI
+./scripts/setup_linux.sh                 # 읽기 전용 환경·권한 진단 (시스템 변경 없음)
 pip install --no-build-isolation --no-deps -e .
 ```
 > 설치 없이 실행할 때는 `PYTHONPATH=src`를 지정해 모듈로 직접 실행할 수 있습니다.
@@ -78,7 +79,7 @@ floating-ui-daemon
 | 도구 | 설명 |
 |---|---|
 | `get_screen_info` | 모니터 논리 해상도, 공유 모드(`share_mode`/`coord_space`/`bounds_version`), 커서 좌표, 캡처·안전장치·`ESC×2` 상태 조회 |
-| `capture_screen` | 전체 화면·창 또는 ROI 캡처 (WebP/JPEG, `include_overlay`, `skip_if_unchanged`, `show_grid`) |
+| `capture_screen` | 전체 화면·창 또는 ROI 캡처 (WebP/JPEG, `include_overlay`, `skip_if_unchanged`, 원본 논리/로컬 좌표 `show_grid`, 빈 오버레이 시 대기 생략) |
 | `move_cursor` | AI+시스템 커서 부드러운 이동 및 상태(`idle`, `observing`, `clicking`, `typing`) 전환 |
 | `click` | 단일/더블(`count=2`)/우·중클릭 + 클릭 리플 표시 |
 | `drag` | 드래그 앤 드롭 |
@@ -166,6 +167,7 @@ floating-ui-mcp  ──(Unix Domain Socket, 0600, SO_PEERCRED)──▶  floatin
 ```bash
 git clone https://github.com/kyeong14/Floating_UI.git
 cd Floating_UI
+./scripts/setup_linux.sh                 # Read-only environment & permission check
 pip install --no-build-isolation --no-deps -e .
 ```
 > You can also run directly without installation by setting `PYTHONPATH=src`.
@@ -204,7 +206,7 @@ floating-ui-daemon
 | Tool | Description |
 |---|---|
 | `get_screen_info` | Query screen dimensions, share scope (`share_mode`/`coord_space`/`bounds_version`), cursor position, capture/safety/Double-ESC status |
-| `capture_screen` | Capture full screen, isolated window, or ROI (WebP/JPEG, `include_overlay`, `skip_if_unchanged`, `show_grid`) |
+| `capture_screen` | Capture full screen, isolated window, or ROI (WebP/JPEG, `include_overlay`, `skip_if_unchanged`, logical/local-coordinate `show_grid`, fast-path when overlay is empty) |
 | `move_cursor` | Smoothly move AI + system cursor and set state (`idle`, `observing`, `clicking`, `typing`) |
 | `click` | Single/double (`count=2`)/right/middle click with click-ripple feedback |
 | `drag` | Drag and drop between logical/local coordinates |

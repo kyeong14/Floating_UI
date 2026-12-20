@@ -776,22 +776,43 @@ class PortalWindowSession:
         return (x1, y1, x2 - x1, y2 - y1)
 
     @staticmethod
-    def _draw_coord_grid(img: Image.Image, step: int = 200) -> Image.Image:
+    def _draw_coord_grid(
+        img: Image.Image,
+        step: int = 200,
+        origin_x: int = 0,
+        origin_y: int = 0,
+        scale_x: float = 1.0,
+        scale_y: float = 1.0,
+    ) -> Image.Image:
         base = img.convert("RGBA")
         overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         w, h = base.size
+        sx = scale_x if scale_x > 0 else 1.0
+        sy = scale_y if scale_y > 0 else 1.0
+        span_x = max(1, int(round(w * sx)))
+        span_y = max(1, int(round(h * sy)))
         line_color = (56, 189, 248, 110)
-        bg_color = (15, 23, 42, 180)
+        bg_color = (15, 23, 42, 185)
         text_color = (248, 250, 252, 235)
-        for x in range(step, w, step):
-            draw.line([(x, 0), (x, h)], fill=line_color, width=1)
-            draw.rectangle([(x + 2, 2), (x + 34, 16)], fill=bg_color)
-            draw.text((x + 4, 3), str(x), fill=text_color)
-        for y in range(step, h, step):
-            draw.line([(0, y), (w, y)], fill=line_color, width=1)
-            draw.rectangle([(2, y + 2), (36, y + 16)], fill=bg_color)
-            draw.text((4, y + 3), str(y), fill=text_color)
+        first_x = ((origin_x // step) + 1) * step
+        for lx in range(first_x, origin_x + span_x, step):
+            px = int(round((lx - origin_x) / sx))
+            if 0 < px < w:
+                draw.line([(px, 0), (px, h)], fill=line_color, width=1)
+                label = str(lx)
+                box_w = max(28, len(label) * 7 + 8)
+                draw.rectangle([(px + 2, 2), (min(w - 1, px + 2 + box_w), 16)], fill=bg_color)
+                draw.text((px + 4, 3), label, fill=text_color)
+        first_y = ((origin_y // step) + 1) * step
+        for ly in range(first_y, origin_y + span_y, step):
+            py = int(round((ly - origin_y) / sy))
+            if 0 < py < h:
+                draw.line([(0, py), (w, py)], fill=line_color, width=1)
+                label = str(ly)
+                box_w = max(28, len(label) * 7 + 8)
+                draw.rectangle([(2, py + 2), (min(w - 1, 2 + box_w), py + 16)], fill=bg_color)
+                draw.text((4, py + 3), label, fill=text_color)
         return Image.alpha_composite(base, overlay).convert("RGB")
 
     @staticmethod
@@ -862,14 +883,22 @@ class PortalWindowSession:
                 new_h = max(1, round(work.height * (eff_max_width / work.width)))
                 work = work.resize((eff_max_width, new_h), Image.Resampling.BILINEAR)
 
-        if show_grid:
-            work = self._draw_coord_grid(work)
-
         sent_w, sent_h = work.size
         base_w = parsed_region[2] if parsed_region else orig_w
         base_h = parsed_region[3] if parsed_region else orig_h
         scale_x = round(base_w / max(1, sent_w), 4)
         scale_y = round(base_h / max(1, sent_h), 4)
+
+        if show_grid:
+            grid_ox = parsed_region[0] if parsed_region else 0
+            grid_oy = parsed_region[1] if parsed_region else 0
+            work = self._draw_coord_grid(
+                work,
+                origin_x=grid_ox,
+                origin_y=grid_oy,
+                scale_x=base_w / max(1, sent_w),
+                scale_y=base_h / max(1, sent_h),
+            )
 
         thumb_bytes, img_hash = self._compute_fingerprint(work)
         cache_key = (

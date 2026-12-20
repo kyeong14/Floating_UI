@@ -7,6 +7,7 @@ loop of `floating-ui-daemon`.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Optional
 
 import gi
@@ -72,6 +73,7 @@ class OverlayManager:
         self._window_title: Optional[str] = None
         self._cursor_idle_hidden: bool = self._auto_hide_cursor_ms > 0
         self._idle_hide_timer_id: Optional[int] = None
+        self._last_overlay_hidden_ts: float = 0.0
 
         self._cursor_window = CursorWindow(size=cursor_size, fps=fps)
         self._annotation_window = AnnotationWindow(
@@ -121,10 +123,30 @@ class OverlayManager:
     def _on_idle_hide_timeout(self) -> bool:
         self._idle_hide_timer_id = None
         self._cursor_idle_hidden = True
+        self._last_overlay_hidden_ts = time.monotonic()
         self._cursor_window.set_state("idle", label=None)
         self._cursor_window.stop_animations()
         self._cursor_window.set_visible_overlay(False)
         Gdk.flush()
+        return False
+
+    def has_visible_overlay(self, grace_ms: int = 80) -> bool:
+        """Return True if any overlay element is currently visible OR was hidden within grace_ms."""
+        if not self._started or not self._visible:
+            return False
+        if self._should_show_cursor():
+            return True
+        if self._emergency_banner:
+            return True
+        if self._share_mode == "region" and self._show_region_border and self._region is not None:
+            return True
+        if self._share_mode == "window":
+            return True
+        if self._annotation_window.get_active_ids():
+            return True
+        if grace_ms > 0 and self._last_overlay_hidden_ts > 0.0:
+            if (time.monotonic() - self._last_overlay_hidden_ts) * 1000.0 < grace_ms:
+                return True
         return False
 
     def _wake_cursor(self, *, schedule_hide: bool = True) -> None:
@@ -382,6 +404,8 @@ class OverlayManager:
     ) -> dict[str, Any]:
         """Clear specified annotation IDs or all active annotations."""
         cleared = self._annotation_window.clear(ids=ids)
+        if cleared:
+            self._last_overlay_hidden_ts = time.monotonic()
         return {
             "ok": True,
             "cleared": cleared,

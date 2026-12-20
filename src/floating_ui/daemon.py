@@ -857,7 +857,16 @@ class FloatingUIDaemon:
                         "height": int(eff_region["height"]),
                     }
 
-        if self.overlay is not None and not include_overlay:
+        need_overlay_hide = (
+            self.overlay is not None
+            and not include_overlay
+            and (
+                not hasattr(self.overlay, "has_visible_overlay")
+                or self.overlay.has_visible_overlay(grace_ms=80)
+            )
+        )
+        if need_overlay_hide:
+            assert self.overlay is not None
             prev_seq = self.capture.get_frame_seq()
             self.overlay.set_visibility(False)
             self._pump_gtk_events()
