@@ -11,7 +11,7 @@
 **Floating_UI**는 Linux(Ubuntu / GNOME Wayland + XWayland) 환경에서 **AI가 개발 중인 프로그램의 실제 PC 화면을 직접 보고, 마우스·키보드 입력으로 동작을 검증·디버깅**할 수 있도록 **MCP(Model Context Protocol) 서버**와 **최상위 투명 클릭 투과(Click-Through) 오버레이 UI**를 결합한 오픈소스 도구입니다.
 
 ### 핵심 특징
-- **초미니멀 AI 가상 커서**: 평상시 화면에 보이는 UI는 네온 시안 AI 커서(`144×144`) 뿐이며, 상태별 시각 피드백(`idle`, `observing`, `clicking` 리플, `typing` 캐럿)을 제공합니다(`idle` 시 CPU 0%).
+- **초미니멀 AI 가상 커서 (유휴 자동 숨김)**: 동작할 때만 네온 시안 AI 커서(`144×144`)와 상태별 피드백(`observing`, `clicking` 리플, `typing` 캐럿)이 나타나며, **동작하지 않을 때는 자동으로 화면에서 사라집니다**(`overlay.auto_hide_cursor_ms: 2000`, `idle` 시 CPU 0%).
 - **온디맨드 최상위 투명 오버레이**: 필요할 때만 화면 최상단에 고대비 한글/영문 텍스트 콜아웃, 하이라이트(사각형/원), 지시 화살표(`point`), 스포트라이트(`spotlight`)를 표시하고 TTL 만료 시 자동 소멸합니다.
 - **100% 클릭 투과 (Click-Through)**: `GDK_BACKEND=x11` + GTK3 `POPUP` + `libXext` `XShapeCombineRectangles(ShapeInput=2, n_rects=0)`을 적용하여 오버레이가 마우스/키보드 이벤트를 절대 가로채지 않습니다.
 - **무팝업 커널 입력 주입 (`/dev/uinput`)**: 절대좌표 마우스(`EV_ABS` + `INPUT_PROP_DIRECT`), 스크롤, 키보드 단축키 및 한글 IME 활성 환경에서도 원문을 보존하는 `type_text`를 지원합니다.
@@ -137,7 +137,7 @@ floating-ui-daemon
 **Floating_UI** is an open-source **MCP (Model Context Protocol) server** paired with a **floating AI cursor and transparent click-through overlay UI** for Linux (Ubuntu / GNOME Wayland + XWayland). It enables AI agents to **see the live PC screen, interact via real mouse/keyboard input, and visually highlight or annotate elements** while debugging desktop applications.
 
 ### Key Features
-- **Minimal Floating AI Cursor**: By default, the only visible UI is a sleek neon-cyan AI cursor (`144×144`) with state feedback (`idle`, `observing`, `clicking` ripple, `typing` caret) and 0% idle CPU usage.
+- **Minimal Floating AI Cursor (Auto-Hide on Idle)**: Shows a sleek neon-cyan AI cursor (`144×144`) with state feedback (`observing`, `clicking` ripple, `typing` caret) while active, and **automatically hides when idle** (`overlay.auto_hide_cursor_ms: 2000`, 0% idle CPU usage).
 - **On-Demand Top-Level Transparent Overlay**: Dynamically renders high-contrast text callouts, highlight boxes/circles, double-stroked pointer arrows (`point`), and dimming spotlights (`spotlight`) on the top layer with automatic TTL expiration.
 - **100% Click-Through**: Built on `GDK_BACKEND=x11` + GTK3 `POPUP` + `libXext` `XShapeCombineRectangles(ShapeInput=2, n_rects=0)` so the overlay never intercepts mouse or keyboard events.
 - **Zero-Popup Kernel Input (`/dev/uinput`)**: Direct virtual absolute pointer (`EV_ABS` + `INPUT_PROP_DIRECT`), scroll, shortcuts, and IME-safe Unicode/Korean `type_text`.

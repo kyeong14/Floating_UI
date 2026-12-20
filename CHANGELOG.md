@@ -5,6 +5,16 @@ All notable changes to **Floating_UI** are documented in this file.
 
 ---
 
+## [0.3.1] — 2026-12-21
+
+### 한국어 (Korean)
+- **유휴(`idle`) 시 AI 마우스 포인터 자동 숨김 (`overlay.auto_hide_cursor_ms: 2000`)**: 데몬 기동 직후 및 마지막 AI 액션 후 2초 동안 무동작 시 `CursorWindow`가 자동으로 사라지고 애니메이션을 정지합니다(`0` 설정 시 비활성화). 새 AI 액션이 시작되면 즉시 표시됩니다.
+
+### English
+- **Auto-Hide AI Cursor When Idle (`overlay.auto_hide_cursor_ms: 2000`)**: Starts hidden on daemon boot and automatically hides `CursorWindow` (stopping animations, 0% CPU) after 2 seconds of inactivity (`0` to disable), waking immediately on the next AI action.
+
+---
+
 ## [0.3.0] — 2026-12-19
 
 ### 한국어 (Korean)
